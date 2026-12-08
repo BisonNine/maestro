@@ -32,7 +32,7 @@ const (
 	// version is the release number, bare semver. Bump it here; nothing else
 	// defines a version. Build tooling reads this line, so keep it a single
 	// assignment on one line.
-	version = "0.5.14"
+	version = "0.5.15"
 )
 
 // Build metadata, injected via ldflags:
