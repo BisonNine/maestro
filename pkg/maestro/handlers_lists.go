@@ -9,7 +9,9 @@ import (
 	"go.bison9.com/agent/toolspec"
 
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 
 	"go.bison9.com/maestro/global"
 )
@@ -93,13 +95,9 @@ func (p *Provider) handleListCreate(call *toolspec.ToolCall) (*toolspec.Result, 
 		return nil, fmt.Errorf("%s", "name parameter is required")
 	}
 
-	// Parse optional initial items
-	var items []global.ListItem
-	args := call.Args
-	if val, ok := args["items"]; ok {
-		if itemsData, err := json.Marshal(val); err == nil {
-			_ = json.Unmarshal(itemsData, &items)
-		}
+	items, err := listItemsArg(call.Args)
+	if err != nil {
+		return &toolspec.Result{ForLLM: err.Error(), IsError: true}, nil
 	}
 
 	if err := p.lists.Create(source, project, playbook, listName, name, description, items); err != nil {
@@ -113,6 +111,56 @@ func (p *Provider) handleListCreate(call *toolspec.ToolCall) (*toolspec.Result, 
 	}
 
 	return createJSONResult(result)
+}
+
+// listItemFieldTypes names the JSON type of each list item field, for the
+// error a field of the wrong type gets.
+var listItemFieldTypes = map[string]string{
+	"id":         "a string",
+	"title":      "a string",
+	"content":    "a string",
+	"source_doc": "a string",
+	"section":    "a string",
+	"tags":       "an array of strings",
+	"complete":   "a boolean",
+}
+
+// listItemsArg reads list_create's optional items argument: an array of item
+// objects. Absent or null means no items. A malformed value is an error that
+// names the element or field that is wrong.
+func listItemsArg(args map[string]any) ([]global.ListItem, error) {
+	raw, ok := args["items"]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return nil, fmt.Errorf("items must be an array of objects")
+	}
+	var elems []json.RawMessage
+	if err := json.Unmarshal(data, &elems); err != nil {
+		return nil, fmt.Errorf("items must be an array of objects")
+	}
+	items := make([]global.ListItem, 0, len(elems))
+	for i, elem := range elems {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(elem, &fields); err != nil || fields == nil {
+			return nil, fmt.Errorf("items[%d] must be an object", i)
+		}
+		var item global.ListItem
+		if err := json.Unmarshal(elem, &item); err != nil {
+			var typeErr *json.UnmarshalTypeError
+			if errors.As(err, &typeErr) {
+				field, _, _ := strings.Cut(typeErr.Field, ".")
+				if want, ok := listItemFieldTypes[field]; ok {
+					return nil, fmt.Errorf("items[%d].%s must be %s", i, field, want)
+				}
+			}
+			return nil, fmt.Errorf("items[%d] is not a valid item: %v", i, err)
+		}
+		items = append(items, item)
+	}
+	return items, nil
 }
 
 func (p *Provider) handleListDelete(call *toolspec.ToolCall) (*toolspec.Result, error) {

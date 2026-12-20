@@ -559,8 +559,8 @@ The history provides a complete audit trail of every LLM interaction, including 
 | `file_search` | Search project files by content (source="project") |
 | `file_convert` | Convert PDF, DOCX, XLSX to Markdown |
 | `file_extract` | Extract zip archives within project files |
-| `project_log_append` | Add entry to project log |
-| `project_log_get` | Retrieve log entries |
+| `project_log_append` | Add entry to project log (with `task`, to that task's own log) |
+| `project_log_get` | Retrieve log entries (with `task`, from that task's own log) |
 
 ---
 
@@ -930,7 +930,7 @@ Lists are structured JSON files for managing collections of items.
 
 | Tool | Purpose |
 |------|---------|
-| `list_create` | Create a new list |
+| `list_create` | Create a new list, optionally with initial `items` (each with its own unique `id`) |
 | `list_get` | Get full list with items |
 | `list_get_summary` | Get list summary with truncation |
 | `list_list` | List all lists |
@@ -942,12 +942,12 @@ Lists are structured JSON files for managing collections of items.
 
 | Tool | Purpose |
 |------|---------|
-| `list_item_add` | Add an item to a list |
+| `list_item_add` | Add an item to a list (optional `tags`) |
 | `list_item_get` | Get a specific item |
-| `list_item_update` | Update an item |
+| `list_item_update` | Update an item (`tags` replaces its tags; `clear_tags` removes them) |
 | `list_item_rename` | Rename an item's ID |
 | `list_item_remove` | Remove an item |
-| `list_item_search` | Search items |
+| `list_item_search` | Search items by `query`, `source_doc`, `section`, `tags` (an item must have all of them), and `complete` |
 
 ### Creating Tasks from Lists
 
@@ -1745,8 +1745,12 @@ QA results appear for ALL QA-enabled tasks, providing visibility into verificati
 | `path` | Task set path prefix |
 | `status` | Execution status filter |
 | `type` | Task type filter |
-| `qa_passed` | QA pass/fail filter |
-| `qa_severity` | Minimum severity level |
+| `qa_verdict` | QA verdict filter: `pass`, `fail`, or `escalate` |
+| `qa_passed` | Shorthand for `qa_verdict`: `true` is `pass`, `false` is `fail` |
+
+The QA filters keep tasks without QA enabled, and leave out QA-enabled tasks
+that have no verdict yet. Giving `qa_passed` and a `qa_verdict` that
+disagrees with it is an error.
 
 ---
 

@@ -1400,6 +1400,27 @@ run_test_expect_fail "5.3.2 Get log from non-existent project" \
     '{"project":"nonexistent"}' \
     "not found"
 
+print_subsection "5.4 Task Logs"
+run_test "5.4.1 Append to a task log" \
+    "project_log_append" \
+    "{\"project\":\"$TEST_PROJECT\",\"task\":\"log-task-1\",\"message\":\"Task log entry\"}" \
+    '"task":"log-task-1"'
+
+run_test "5.4.2 Get the task log" \
+    "project_log_get" \
+    "{\"project\":\"$TEST_PROJECT\",\"task\":\"log-task-1\"}" \
+    "Task log entry"
+
+run_test_expect_fail "5.4.3 Error - task log name with a path separator" \
+    "project_log_append" \
+    "{\"project\":\"$TEST_PROJECT\",\"task\":\"../escape\",\"message\":\"m\"}" \
+    "must not contain"
+
+run_test_expect_fail "5.4.4 Error - get task log with a path separator" \
+    "project_log_get" \
+    "{\"project\":\"$TEST_PROJECT\",\"task\":\"../escape\"}" \
+    "must not contain"
+
 #===============================================================================
 # SECTION 6: Task Set and Task Tools
 #===============================================================================
@@ -1667,6 +1688,26 @@ run_test "7.4.3 Generate report with path filter" \
     "task_report" \
     "{\"project\":\"$TEST_PROJECT\",\"path\":\"analysis\",\"format\":\"markdown\"}" \
     "Report"
+
+run_test "7.4.4 Generate report filtered by qa_passed=false" \
+    "task_report" \
+    "{\"project\":\"$TEST_PROJECT\",\"qa_passed\":false,\"format\":\"markdown\"}" \
+    "Project Report"
+
+run_test "7.4.5 Generate report filtered by qa_verdict=escalate" \
+    "task_report" \
+    "{\"project\":\"$TEST_PROJECT\",\"qa_verdict\":\"escalate\",\"format\":\"markdown\"}" \
+    "Project Report"
+
+run_test_expect_fail "7.4.6 Error - unknown qa_verdict" \
+    "task_report" \
+    "{\"project\":\"$TEST_PROJECT\",\"qa_verdict\":\"passed\"}" \
+    "invalid qa_verdict"
+
+run_test_expect_fail "7.4.7 Error - qa_passed and qa_verdict disagree" \
+    "task_report" \
+    "{\"project\":\"$TEST_PROJECT\",\"qa_passed\":true,\"qa_verdict\":\"fail\"}" \
+    "give one of them"
 
 print_subsection "7.5 Reset Task Set"
 run_test "7.5.1 Reset task set (mode=all)" \
@@ -2018,6 +2059,26 @@ run_test_expect_fail "11.2.8 Create list in reference (read-only)" \
     '{"list":"test","name":"Test","source":"reference"}' \
     "read-only"
 
+run_test "11.2.9 Create list with initial items" \
+    "list_create" \
+    '{"list":"seeded","name":"Seeded","project":"list-test-proj","items":[{"id":"s-1","title":"First","content":"One","tags":["alpha"]},{"id":"s-2","title":"Second","content":"Two"}]}' \
+    '"created":true'
+
+run_test "11.2.10 Verify initial items were stored" \
+    "list_get_summary" \
+    '{"list":"seeded","project":"list-test-proj"}' \
+    '"item_count":2'
+
+run_test_expect_fail "11.2.11 Error - items is not an array" \
+    "list_create" \
+    '{"list":"bad-items","name":"Bad","project":"list-test-proj","items":"s-1,s-2"}' \
+    "items must be an array of objects"
+
+run_test_expect_fail "11.2.12 Error - item field of the wrong type" \
+    "list_create" \
+    '{"list":"bad-items","name":"Bad","project":"list-test-proj","items":[{"id":"s-1","title":"First","content":"One","tags":"alpha"}]}' \
+    "items\[0\].tags must be an array of strings"
+
 print_subsection "11.3 List Item Operations"
 run_test "11.3.1 Add item to list (auto-generates ID)" \
     "list_item_add" \
@@ -2182,6 +2243,37 @@ run_test "11.4.7.4 Verify item still complete=false" \
     "list_item_get" \
     '{"list":"controls","source":"playbook","playbook":"list-test-playbook","id":"item-001"}' \
     '"complete":false'
+
+print_subsection "11.4.8 Tags"
+run_test "11.4.8.1 Add item with tags" \
+    "list_item_add" \
+    '{"list":"requirements","project":"list-test-proj","title":"Tagged","content":"Tagged item","tags":["tag-a","tag-b"]}' \
+    '"added":true'
+
+run_test "11.4.8.2 Search by tags (all must match)" \
+    "list_item_search" \
+    '{"list":"requirements","project":"list-test-proj","tags":["tag-a","tag-b"]}' \
+    '"total_count":1'
+
+run_test "11.4.8.3 Update item tags" \
+    "list_item_update" \
+    '{"list":"requirements","project":"list-test-proj","id":"item-005","tags":["tag-c"]}' \
+    '"updated":true'
+
+run_test "11.4.8.4 Search by the replaced tag finds nothing" \
+    "list_item_search" \
+    '{"list":"requirements","project":"list-test-proj","tags":["tag-a"]}' \
+    '"total_count":0'
+
+run_test "11.4.8.5 Search by the new tag" \
+    "list_item_search" \
+    '{"list":"requirements","project":"list-test-proj","tags":["tag-c"]}' \
+    '"total_count":1'
+
+run_test "11.4.8.6 Remove the tagged item" \
+    "list_item_remove" \
+    '{"list":"requirements","project":"list-test-proj","id":"item-005"}' \
+    '"removed":true'
 
 print_subsection "11.5 List Item Remove"
 run_test "11.5.1 Remove item" \
@@ -2557,6 +2649,11 @@ run_test_expect_fail "13.1.8 Error - create taskset with max_worker above the li
     "{\"project\":\"$TEST_PROJECT\",\"path\":\"limits-too-high\",\"title\":\"Too High\",\"max_worker\":6}" \
     "max_worker must be at most"
 
+run_test_expect_fail "13.1.9 Error - create taskset with a negative max_qa" \
+    "taskset_create" \
+    "{\"project\":\"$TEST_PROJECT\",\"path\":\"limits-negative\",\"title\":\"Negative\",\"max_qa\":-1}" \
+    "max_qa must be at least 1"
+
 print_subsection "13.2 taskset_get"
 
 run_test "13.2.1 Get taskset created in 13.1.1" \
@@ -2612,6 +2709,16 @@ run_test_expect_fail "13.4.6 Error - update max_qa above the limit" \
     "taskset_update" \
     "{\"project\":\"$TEST_PROJECT\",\"path\":\"$TEST_TASKSET3_PATH\",\"max_qa\":6}" \
     "max_qa must be at most"
+
+run_test_expect_fail "13.4.7 Error - update with a negative max_worker" \
+    "taskset_update" \
+    "{\"project\":\"$TEST_PROJECT\",\"path\":\"$TEST_TASKSET3_PATH\",\"max_worker\":-1}" \
+    "max_worker must be at least 1"
+
+run_test "13.4.8 Verify limits unchanged after the refused update" \
+    "taskset_get" \
+    "{\"project\":\"$TEST_PROJECT\",\"path\":\"$TEST_TASKSET3_PATH\"}" \
+    '"max_worker":5,"max_qa":1'
 
 print_subsection "13.5 task_create"
 

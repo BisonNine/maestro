@@ -231,6 +231,27 @@ func (p *Provider) handleTaskReport(call *toolspec.ToolCall) (*toolspec.Result, 
 		return nil, fmt.Errorf("%s", "project is required")
 	}
 
+	switch qaVerdict {
+	case "", global.QAVerdictPass, global.QAVerdictFail, global.QAVerdictEscalate:
+	default:
+		return &toolspec.Result{ForLLM: fmt.Sprintf("invalid qa_verdict %q: must be one of pass, fail, escalate", qaVerdict), IsError: true}, nil
+	}
+	// qa_passed is shorthand for qa_verdict pass (true) or fail (false).
+	if raw, ok := call.Args["qa_passed"]; ok && raw != nil {
+		passed, ok := raw.(bool)
+		if !ok {
+			return &toolspec.Result{ForLLM: "qa_passed must be true or false", IsError: true}, nil
+		}
+		implied := global.QAVerdictFail
+		if passed {
+			implied = global.QAVerdictPass
+		}
+		if qaVerdict != "" && qaVerdict != implied {
+			return &toolspec.Result{ForLLM: fmt.Sprintf("qa_passed=%t means qa_verdict %q, but qa_verdict is %q: give one of them", passed, implied, qaVerdict), IsError: true}, nil
+		}
+		qaVerdict = implied
+	}
+
 	// Build filter
 	var filter *reporting.ReportFilter
 	if path != "" || status != "" || qaVerdict != "" || taskType != "" {

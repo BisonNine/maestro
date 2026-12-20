@@ -9,6 +9,7 @@ import (
 	"go.bison9.com/agent/toolspec"
 
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -43,16 +44,16 @@ func (p *Provider) handleTaskSetCreate(call *toolspec.ToolCall) (*toolspec.Resul
 		return nil, fmt.Errorf("%s", "title is required")
 	}
 
-	// Validate limits if provided
+	// Validate limits if provided; 0 means the default
 	var limits global.Limits
-	if maxWorker > 0 {
+	if maxWorker != 0 {
 		validated, err := global.ValidateMaxWorker(maxWorker)
 		if err != nil {
 			return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 		}
 		limits.MaxWorker = validated
 	}
-	if maxQA > 0 {
+	if maxQA != 0 {
 		validated, err := global.ValidateMaxQA(maxQA)
 		if err != nil {
 			return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
@@ -140,8 +141,9 @@ func (p *Provider) handleTaskSetUpdate(call *toolspec.ToolCall) (*toolspec.Resul
 	titleStr := parseString(call.Args, "title", "")
 	descriptionStr := parseString(call.Args, "description", "")
 	parallelStr := parseString(call.Args, "parallel", "")
-	maxWorkerVal := int(parseFloat64(call.Args, "max_worker", -1))
-	maxQAVal := int(parseFloat64(call.Args, "max_qa", -1))
+	// NaN marks a limit that was not given, so a negative one is validated.
+	maxWorkerArg := parseFloat64(call.Args, "max_worker", math.NaN())
+	maxQAArg := parseFloat64(call.Args, "max_qa", math.NaN())
 	workerResponseTemplate := parseString(call.Args, "worker_response_template", "")
 	workerReportTemplate := parseString(call.Args, "worker_report_template", "")
 	qaResponseTemplate := parseString(call.Args, "qa_response_template", "")
@@ -171,17 +173,17 @@ func (p *Provider) handleTaskSetUpdate(call *toolspec.ToolCall) (*toolspec.Resul
 	}
 
 	// Handle limits updates
-	if maxWorkerVal >= 0 || maxQAVal >= 0 {
+	if !math.IsNaN(maxWorkerArg) || !math.IsNaN(maxQAArg) {
 		limits = &global.Limits{}
-		if maxWorkerVal >= 0 {
-			validated, err := global.ValidateMaxWorker(maxWorkerVal)
+		if !math.IsNaN(maxWorkerArg) {
+			validated, err := global.ValidateMaxWorker(int(maxWorkerArg))
 			if err != nil {
 				return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 			}
 			limits.MaxWorker = validated
 		}
-		if maxQAVal >= 0 {
-			validated, err := global.ValidateMaxQA(maxQAVal)
+		if !math.IsNaN(maxQAArg) {
+			validated, err := global.ValidateMaxQA(int(maxQAArg))
 			if err != nil {
 				return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 			}

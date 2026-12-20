@@ -6,6 +6,14 @@ starts with 0.5.16; earlier versions are not recorded here.
 
 ## [0.5.16]
 
+### Security
+
+- **BREAKING:** `project_log_append` and `project_log_get` refuse a `task`
+  containing `/` or `\` (`invalid task "<task>": must not contain / or \`).
+  Before, such a value could read or write a `.log` file outside the
+  project's results directory. Migration: name the task without a path
+  separator, for example by its UUID.
+
 ### Added
 
 - `taskset_create` and `taskset_update` now declare their `max_worker` and
@@ -22,6 +30,16 @@ starts with 0.5.16; earlier versions are not recorded here.
   managed by Maestro and is safe to leave alone. Embedding hosts:
   `RunRequest` and `DispatchRequest` gain a `Target` field (opaque data
   stored in the record), not used yet.
+- Arguments the tools already accepted are now declared in their schemas, so
+  clients and models can discover them: `items` on `list_create` (initial
+  items, each with its own unique `id`), `tags` on `list_item_add`,
+  `list_item_update`, and `list_item_search`, `task` on `project_log_append`
+  and `project_log_get` (a task's own log instead of the project log), and
+  `qa_verdict` on `task_report` (`pass`, `fail`, or `escalate`).
+- `task_report` now applies `qa_passed`: `true` filters on QA verdict `pass`
+  and `false` on `fail`. It was declared but always ignored, so the report
+  was never filtered. As with `qa_verdict`, tasks without QA enabled are
+  always included.
 
 ### Changed
 
@@ -33,8 +51,32 @@ starts with 0.5.16; earlier versions are not recorded here.
 - Updated the agent SDK (`go.bison9.com/agent`) to v0.2.9 and
   `github.com/mark3labs/mcp-go` to v1.10.0.
 
+### Removed
+
+- The `qa_severity` argument of `task_report` and the `qa_max_iterations`
+  argument of `task_create`. Both were declared but always ignored, so no
+  call changes behaviour. Filter the report with `qa_verdict` or `qa_passed`
+  instead; the QA call limit is the task set's `max_qa` (`taskset_create`,
+  `taskset_update`).
+
 ### Fixed
 
+- **BREAKING:** `list_create` refuses a malformed `items` value with an
+  error that names what is wrong, for example `items must be an array of
+  objects`, `items[1] must be an object`, or `items[0].tags must be an array
+  of strings`, and creates no list. Before, a value that was not an array,
+  or an item field of the wrong type, could quietly create the list without
+  its items. Migration: pass an array of item objects.
+- **BREAKING:** `task_report` refuses an unknown `qa_verdict` (`invalid
+  qa_verdict "<value>": must be one of pass, fail, escalate`), a `qa_passed`
+  that is not a boolean (`qa_passed must be true or false`), and a
+  `qa_passed` that disagrees with `qa_verdict`. Before, an unknown verdict
+  quietly left out every task with QA enabled. Migration: use `pass`,
+  `fail`, or `escalate`, and give only one of the two filters.
+- **BREAKING:** `taskset_create` and `taskset_update` refuse a negative
+  `max_worker` or `max_qa` (`max_worker must be at least 1`, `max_qa must be
+  at least 1`), as they already refused a value above 5. Before, a negative
+  value was quietly ignored. Migration: give 1 to 5, or 0 for the default.
 - `taskset_update` given only one of `max_worker` or `max_qa` no longer
   resets the other one, or the task set's infrastructure retry limit, to its
   default. Limits that are not given keep their stored values.

@@ -151,6 +151,15 @@ func validateProjectName(name string) error {
 	return nil
 }
 
+// validateTaskLogName refuses a task name for a task log that is not a single
+// file-name component, so the log stays in the project's results directory.
+func validateTaskLogName(task string) error {
+	if strings.ContainsAny(task, `/\`) {
+		return fmt.Errorf("invalid task %q: must not contain / or \\", task)
+	}
+	return nil
+}
+
 // validateProjectStatus validates a project status value
 func validateProjectStatus(status string) error {
 	validStatuses := map[string]bool{
@@ -576,6 +585,9 @@ func (s *Service) AppendLog(project, taskID, message string) error {
 
 	// If task ID is provided, log to task-specific log
 	if taskID != "" {
+		if err := validateTaskLogName(taskID); err != nil {
+			return err
+		}
 		// Task logs are stored with their results
 		taskLogPath := filepath.Join(s.getResultsDir(project), fmt.Sprintf("task-%s.log", taskID))
 
@@ -626,6 +638,9 @@ func (s *Service) GetLog(project, taskID string, limit, offset int) (*LogResult,
 
 	var logPath string
 	if taskID != "" {
+		if err := validateTaskLogName(taskID); err != nil {
+			return nil, err
+		}
 		logPath = filepath.Join(s.getResultsDir(project), fmt.Sprintf("task-%s.log", taskID))
 	} else {
 		logPath = s.getProjectLogPath(project)

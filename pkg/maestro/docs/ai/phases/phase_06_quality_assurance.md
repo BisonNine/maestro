@@ -221,6 +221,10 @@ If using inline QA (tasks with `qa_enabled=true`):
    )
    ```
 
+   `qa_passed=false` is the same as `qa_verdict="fail"`. To see escalated
+   tasks, use `qa_verdict="escalate"`. Tasks without QA enabled are always
+   included.
+
 ## QA Verification Checklist
 
 For each task output, QA should verify:
