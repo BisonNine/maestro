@@ -43,9 +43,31 @@ type stageDispatcher struct {
 	testLLMErr  error         // TestLLM fails with this error
 	recovery    *config.LLMRecoveryConfig
 	onCall      func(stage, prompt string) // called at the start of every task call, if set
+	blockSkip   int                        // calls of blockAt let through before one blocks
+	blockTest   bool                       // TestLLM (the pre-flight check) waits like a blocked call
 
 	mu         sync.Mutex
 	qaVerdicts []string
+	calls      map[string]int // task calls made, by stage
+}
+
+// callCount returns how many task calls were made at stage.
+func (d *stageDispatcher) callCount(stage string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.calls[stage]
+}
+
+// wait blocks like a call at stage blockAt: signals, then waits for release.
+func (d *stageDispatcher) wait(stage string) {
+	if d.onBlock != nil {
+		d.onBlock()
+	}
+	select {
+	case d.reached <- stage:
+	default:
+	}
+	<-d.release
 }
 
 func stageOf(prompt string) string {
@@ -68,15 +90,15 @@ func (d *stageDispatcher) Dispatch(_ context.Context, req *llm.DispatchRequest) 
 	if stage == d.panicAt {
 		panic("simulated dispatcher panic")
 	}
-	if stage == d.blockAt {
-		if d.onBlock != nil {
-			d.onBlock()
-		}
-		select {
-		case d.reached <- stage:
-		default:
-		}
-		<-d.release
+	d.mu.Lock()
+	if d.calls == nil {
+		d.calls = make(map[string]int)
+	}
+	d.calls[stage]++
+	block := stage == d.blockAt && d.calls[stage] > d.blockSkip
+	d.mu.Unlock()
+	if block {
+		d.wait(stage)
 	}
 
 	fail := &llm.DispatchResult{ExitCode: 1, Stderr: "unavailable"}
@@ -106,6 +128,9 @@ func (d *stageDispatcher) GetLLM(id string) *config.LLM {
 }
 func (d *stageDispatcher) GetExecInfo(string) *llm.LLMExecInfo { return &llm.LLMExecInfo{} }
 func (d *stageDispatcher) TestLLM(string) (bool, error) {
+	if d.blockTest {
+		d.wait("preflight")
+	}
 	return !d.unavailable, d.testLLMErr
 }
 
@@ -454,6 +479,8 @@ func TestRunRecord_ParallelWorkers(t *testing.T) {
 	var mu sync.Mutex
 	workersArrived := 0
 	together := make(chan struct{})
+	bothRead := make(chan struct{}) // neither returns (clearing its entry) before both have read
+	readers := 0
 	overlapSeen := 0
 	d.onCall = func(stage, prompt string) {
 		uuid := uuidOf[tagRe.FindString(prompt)]
@@ -495,7 +522,16 @@ func TestRunRecord_ParallelWorkers(t *testing.T) {
 			}
 			mu.Lock()
 			overlapSeen++
+			readers++
+			if readers == 2 {
+				close(bothRead)
+			}
 			mu.Unlock()
+			select {
+			case <-bothRead:
+			case <-time.After(10 * time.Second):
+				t.Error("the other worker call never read the record")
+			}
 		}
 		if len(rec.InFlight) > 2 {
 			t.Errorf("record has %d calls in flight, more than max_concurrent 2: %v", len(rec.InFlight), rec.InFlight)

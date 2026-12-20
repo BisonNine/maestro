@@ -152,15 +152,19 @@ const (
 	QAVerdictEscalate = "escalate" // Cannot be resolved by QA, flag for escalation
 
 	// Run Record Constants (projects/<project>/runs/<run-id>.json)
-	RunKindRun       = "run"      // started by task_run
-	RunKindDispatch  = "dispatch" // started by task_dispatch
-	RunStateRunning  = "running"
-	RunStageWorker   = "worker"
-	RunStageQA       = "qa"
-	RunStageRevision = "revision"
-	RunRecordSuffix  = ".json"
-	RunLockSuffix    = ".lock"
-	RunStartLockName = "start.lock" // serialises the cross-process "already running" check
+	RunKindRun               = "run"      // started by task_run
+	RunKindDispatch          = "dispatch" // started by task_dispatch
+	RunStateRunning          = "running"
+	RunStateResumePending    = "resume_pending"    // process stopped; resumes once its resume delay has passed
+	RunStateInterrupted      = "interrupted"       // process stopped; not being resumed (see the record's reason)
+	RunStateGivenUp          = "given_up"          // resume limit reached; its callers have been told
+	RunStateAwaitingDelivery = "awaiting_delivery" // finished; the host has not yet confirmed its notifications
+	RunStageWorker           = "worker"
+	RunStageQA               = "qa"
+	RunStageRevision         = "revision"
+	RunRecordSuffix          = ".json"
+	RunLockSuffix            = ".lock"
+	RunStartLockName         = "start.lock" // serialises the cross-process "already running" check
 
 	// Path Constants
 	MaxTaskPathDepth  = 3
@@ -204,6 +208,10 @@ const (
 	// Limits: QA Iterations (billable LLM invocations for QA phase)
 	DefaultMaxQA = 2 // Default QA iterations per task
 	MaxQALimit   = 5 // Upper limit for QA iterations
+
+	// Runs: how many times Runner.Recover resumes an interrupted run before
+	// giving up on it, when RecoverOptions.MaxResumes is 0.
+	DefaultMaxRunResumes = 3
 
 	// Runner Default Values
 	DefaultMaxConcurrent     = 5

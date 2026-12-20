@@ -75,7 +75,7 @@ func TestRunRecord_StartAfterProjectGone(t *testing.T) {
 	if err := tr.projects.Delete(recProject); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	_, err := tr.startRun(RunRecord{Kind: global.RunKindRun, Project: recProject})
+	_, _, err := tr.startRun(RunRecord{Kind: global.RunKindRun, Project: recProject})
 	if err == nil || !strings.Contains(err.Error(), "project not found: "+recProject) {
 		t.Errorf("startRun error = %v, want project not found", err)
 	}

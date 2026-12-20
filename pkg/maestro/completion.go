@@ -14,6 +14,45 @@ import (
 	"go.bison9.com/maestro/runner"
 )
 
+// Delivery is one completion notification of a run, for the host to deliver
+// (HostDeps.Deliver). Once it is stored, the host confirms it with
+// Runner.Delivered(Project, RunID, Path).
+type Delivery struct {
+	Project string           // the run's project
+	RunID   string           // the run's id
+	Path    string           // the task set the notification reports on
+	Target  json.RawMessage  // the run's target (HostDeps.CompletionTarget)
+	Result  *toolspec.Result // the notification
+}
+
+// CompletionSink returns a runner.CompletionSink that renders each completion
+// payload as a notification, as task_run and task_dispatch do, and hands it to
+// deliver with what identifies it. target is the run's target: what
+// HostDeps.CompletionTarget returned, or RunInfo.Target after a restart.
+func CompletionSink(target json.RawMessage, deliver func(Delivery)) runner.CompletionSink {
+	return func(payload []byte) {
+		var cp runner.CallbackPayload
+		if err := json.Unmarshal(payload, &cp); err != nil {
+			deliver(Delivery{Target: target, Result: unparsableCompletion()})
+			return
+		}
+		deliver(Delivery{Project: cp.Project, RunID: cp.RunID, Path: cp.Path, Target: target, Result: notificationResult(&cp)})
+	}
+}
+
+// completionFor returns what task_run and task_dispatch hand the runner for a
+// call: the run's target, the completion sink, and whether the host confirms
+// deliveries (HostDeps.Deliver).
+func (p *Provider) completionFor(call *toolspec.ToolCall) (target json.RawMessage, sink runner.CompletionSink, confirm bool) {
+	if p.completionTarget != nil {
+		target = p.completionTarget(call)
+	}
+	if p.deliver != nil && target != nil {
+		return target, CompletionSink(target, p.deliver), true
+	}
+	return target, completionSink(call), false
+}
+
 // completionSink adapts a per-call Notify hook into a runner.CompletionSink.
 // When a taskset run finishes, the runner emits a JSON CallbackPayload; this
 // parses it and delivers an agent-facing notification through the host's async
@@ -28,12 +67,16 @@ func completionSink(call *toolspec.ToolCall) runner.CompletionSink {
 	return func(payload []byte) {
 		var cp runner.CallbackPayload
 		if err := json.Unmarshal(payload, &cp); err != nil {
-			notify(&toolspec.Result{
-				ForLLM: "[TASK NOTIFICATION] A Maestro task run finished, but its completion payload could not be parsed.",
-			})
+			notify(unparsableCompletion())
 			return
 		}
 		notify(notificationResult(&cp))
+	}
+}
+
+func unparsableCompletion() *toolspec.Result {
+	return &toolspec.Result{
+		ForLLM: "[TASK NOTIFICATION] A Maestro task run finished, but its completion payload could not be parsed.",
 	}
 }
 
@@ -42,6 +85,7 @@ func completionSink(call *toolspec.ToolCall) runner.CompletionSink {
 // retrieval instructions) for the model.
 func notificationResult(cp *runner.CallbackPayload) *toolspec.Result {
 	failed := cp.Event != "completed"
+	interrupted := cp.Event == "interrupted"
 
 	// Explicit done/failed/total counts so a partial-failure run is unmistakable
 	// at a glance, without scanning every task line. "done" covers terminal
@@ -59,24 +103,36 @@ func notificationResult(cp *runner.CallbackPayload) *toolspec.Result {
 		}
 	}
 	counts := fmt.Sprintf("%d done, %d failed of %d task(s)", done, failedCount, total)
+	resumed := ""
+	if cp.Resumes > 0 && !interrupted {
+		resumed = fmt.Sprintf(" Resumed %d time(s) after an interruption.", cp.Resumes)
+	}
 
 	var u strings.Builder
 	u.WriteString("━━━ TASK NOTIFICATION ━━━\n")
-	if failed {
-		fmt.Fprintf(&u, "Maestro taskset '%s' (project '%s') finished with failures: %s.\n", cp.Path, cp.Project, counts)
+	switch {
+	case interrupted:
+		fmt.Fprintf(&u, "Maestro taskset '%s' (project '%s') was interrupted by a restart and not resumed: %s. %s.\n", cp.Path, cp.Project, cp.ErrorMessage, counts)
+	case failed:
+		fmt.Fprintf(&u, "Maestro taskset '%s' (project '%s') finished with failures: %s.%s\n", cp.Path, cp.Project, counts, resumed)
 		if cp.ErrorMessage != "" {
 			fmt.Fprintf(&u, "Error: %s\n", cp.ErrorMessage)
 		}
-	} else {
-		fmt.Fprintf(&u, "Maestro taskset '%s' (project '%s') completed: %s.\n", cp.Path, cp.Project, counts)
+	default:
+		fmt.Fprintf(&u, "Maestro taskset '%s' (project '%s') completed: %s.%s\n", cp.Path, cp.Project, counts, resumed)
 	}
 	u.WriteString("━━━")
 
 	var l strings.Builder
-	fmt.Fprintf(&l, "[TASK NOTIFICATION] Maestro taskset '%s' in project '%s' finished — event: %s (%s).\n",
-		cp.Path, cp.Project, cp.Event, counts)
-	if failed && cp.ErrorMessage != "" {
-		fmt.Fprintf(&l, "Failure: %s (%s)\n", cp.ErrorMessage, cp.ErrorCode)
+	if interrupted {
+		fmt.Fprintf(&l, "[TASK NOTIFICATION] Maestro taskset '%s' in project '%s' was interrupted by a restart and not resumed — event: %s (%s). Reason: %s. Unfinished tasks are still waiting; call task_run with project=\"%s\" and path=\"%s\" to continue.\n",
+			cp.Path, cp.Project, cp.Event, counts, cp.ErrorMessage, cp.Project, cp.Path)
+	} else {
+		fmt.Fprintf(&l, "[TASK NOTIFICATION] Maestro taskset '%s' in project '%s' finished — event: %s (%s).%s\n",
+			cp.Path, cp.Project, cp.Event, counts, resumed)
+		if failed && cp.ErrorMessage != "" {
+			fmt.Fprintf(&l, "Failure: %s (%s)\n", cp.ErrorMessage, cp.ErrorCode)
+		}
 	}
 	for _, t := range cp.Tasks {
 		fmt.Fprintf(&l, "- task %d '%s': %s", t.ID, t.Title, t.Status)

@@ -76,6 +76,10 @@ func New(cfg *config.Config, logger *logging.Logger) (*Server, error) {
 	)
 	llmService := llm.NewService(cfg, logger, nil) // No longer using library for context
 	runnerService := runner.New(cfg, logger, nil, playbooksService, referenceService, llmService, tasksService, projectsService)
+	// Runs left by a Maestro process that stopped are marked interrupted, as
+	// task_status shows; a task_run continues them. Nothing resumes on its
+	// own: whoever started them is not connected to this process.
+	runnerService.Recover(runner.RecoverOptions{Resume: false})
 
 	// Create MCP server
 	mcpServer := server.NewMCPServer(

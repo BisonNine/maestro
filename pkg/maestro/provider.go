@@ -45,6 +45,18 @@ type HostDeps struct {
 	// use it for tasks given no code; it is called while the tool call is
 	// handled, not when the tasks later run.
 	Billing func(ctx context.Context) string
+	// CompletionTarget, when set, is called while task_run or task_dispatch
+	// is handled. What it returns identifies the caller to the host (opaque to
+	// Maestro); it is stored with the run, handed back by Runner.Recover after
+	// a restart (RunInfo.Target), and given to Deliver.
+	CompletionTarget func(call *toolspec.ToolCall) json.RawMessage
+	// Deliver, when set together with CompletionTarget, delivers the
+	// completion notifications of task_run and task_dispatch in place of
+	// call.Notify, and makes them durable: a run is kept until the host calls
+	// Runner.Delivered(d.Project, d.RunID, d.Path) for each notification, and
+	// one not confirmed before a restart is handed over again by
+	// Runner.Recover. Build Recover's Attachment.Notify with CompletionSink.
+	Deliver func(Delivery)
 }
 
 // Provider implements toolspec.ToolProvider for Maestro.
@@ -61,6 +73,8 @@ type Provider struct {
 	markNonDestructive bool
 	hostDispatched     bool
 	knowledge          bool // a knowledge source is set: the knowledge parameter is offered
+	completionTarget   func(call *toolspec.ToolCall) json.RawMessage
+	deliver            func(Delivery)
 	deps               toolspec.Deps
 }
 
@@ -93,6 +107,8 @@ func (p *Provider) RegisterTools(deps toolspec.Deps) []toolspec.ToolDefinition {
 		importAllowed = hd.ImportAllowed
 		knowledgeSrc = hd.Knowledge
 		hostBilling = hd.Billing
+		p.completionTarget = hd.CompletionTarget
+		p.deliver = hd.Deliver
 	} else if l, ok := deps.Host.(*logging.Logger); ok && l != nil {
 		// Fallback for previous implementation
 		p.logger = l

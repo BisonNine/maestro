@@ -1076,8 +1076,111 @@ project's `runs/` directory while it is in progress:
   project, between processes. It stays.
 
 Both files of a run are removed when it ends, however it ends (completed,
-pre-flight failure, recovery timeout). A record left behind by a process
-that was killed or crashed stays on disk; it does not stop a new `task_run`.
+pre-flight failure, recovery timeout), except in the two cases below (a run
+given up after restarts, and a run awaiting delivery).
+
+#### Interrupted runs
+
+A record whose lock nobody holds belongs to a run whose process stopped (it
+was killed, crashed, or the machine restarted). Maestro calls such a run
+**interrupted**. A restart is not a task failure: the run's caller is not told
+about it, only the project log and `task_status` are.
+
+When an interrupted run is first noticed, Maestro gives back the model call
+that was cut off, so it does not count against `max_worker` or `max_qa`:
+
+- a worker call in flight whose result was not saved: work invocations - 1;
+- a QA call in flight (QA status still `processing`): QA invocations - 1, QA
+  status `waiting`, and work status `waiting` if a revision had saved it as
+  done;
+- a revision in flight after a QA verdict `fail` (work `waiting`, no saved
+  result for the latest invocation): work invocations - 1. The QA verdict
+  that asked for the revision was saved, so it is kept.
+
+A call whose result was saved is never given back, and Maestro saves the time
+of the interruption before giving anything back, so a crash during this step
+can lose a refund but never repeat one. The project log gets
+`Run interrupted: the process stopped while it was running (run <id>).` and,
+for each call given back,
+`Task <n>: interrupted during <its worker call | QA | a revision>; the attempt is not counted`.
+
+What happens next depends on the host:
+
+- **Stand-alone Maestro** marks the run interrupted at start-up with the
+  reason `automatic resume is off; call task_run to continue` and never
+  resumes it by itself. `task_run` continues the work.
+- **An embedding host** that calls `Runner.Recover` with `Resume: true`
+  (see "Host API for recovery" below) resumes the run with its original caller, up to
+  `MaxResumes` times (default 3). After that the run is **given up**: the
+  caller gets one notification with event `interrupted`, `error_code`
+  `run_interrupted` and the reason `gave up after <n> interrupted resumes`,
+  and the record stays until a `task_run` covers it. A host that does not
+  call `Recover` gets the stand-alone behaviour only when a `task_run`
+  supersedes the record (below); nothing is marked at start-up.
+
+A run is not resumed while another run of the same project is in progress,
+when the project's status is `cancelled` (reason `the project is cancelled`),
+or when the host declines it (the host's reason). A record whose task sets
+were all deleted is removed.
+
+A `task_run` whose path covers every task set of an interrupted run (same
+type, path a prefix of each) **supersedes** it: the cut-off call is given
+back, the record is removed, the log says
+`Interrupted run <id> superseded by a new run`, and the new run also reports
+on the old run's task sets. A `task_run` that does not cover it leaves it
+alone.
+
+`task_status` lists the project's runs that are not plain completed runs
+under `runs`, each with `id`, `kind`, `path`, `state` (`running`,
+`resume_pending` or `interrupted`), `resumes`, `max_resumes`,
+`interrupted_at`, `next_resume_at`, `reason` and `in_flight`. The field is
+omitted when there are none.
+
+Interrupted worker subprocesses are not stopped. A `command`-mode LLM's
+process is started in its own process group and is not tied to Maestro's
+lifetime, so after a kill it may run to completion; its output is discarded.
+
+#### Delivery confirmation
+
+A host that sets `HostDeps.Deliver` gets each completion notification through
+it, with the project, run id and task-set path, and must confirm each one
+with `Runner.Delivered(project, runID, path)` once it has stored or sent it.
+Until all of a run's notifications are confirmed, its record stays, in state
+`awaiting_delivery`, with the exact notifications in `outbox`, and its lock
+stays held (so `project_rename` and `project_delete` still refuse). It is not
+a run in progress and `task_status` does not list it. After a restart,
+`Recover` with `Resume: true` hands the unconfirmed notifications, and only
+those, to the host again unchanged.
+
+#### Host API for recovery
+
+An embedding host (one that passes `maestro.HostDeps` to the provider) wires
+recovery with these, all additive:
+
+- `HostDeps.CompletionTarget func(*toolspec.ToolCall) json.RawMessage`:
+  called once when `task_run` or `task_dispatch` starts; the host returns
+  whatever identifies where the notification goes (for example a chat or an
+  agent). Maestro stores it in the run record and gives it back after a
+  restart.
+- `HostDeps.Deliver func(maestro.Delivery)`: with `CompletionTarget`, the
+  notifications of runs started by tool calls go here instead of to
+  `call.Notify`, and each must be confirmed with `Runner.Delivered`.
+  `Delivery` carries `Project`, `RunID`, `Path`, `Target` and `Result` (the
+  same `toolspec.Result` that `call.Notify` would get).
+- `maestro.CompletionSink(target, deliver)` builds the sink that turns
+  Maestro's notification into a `Delivery`; use it in `Attach`.
+- `Runner.Recover(runner.RecoverOptions{Resume, MaxResumes, ResumeDelay,
+  Attach})`: call it once at start-up, after the host can deliver
+  notifications, and again whenever runs may be waiting out `ResumeDelay`.
+  `Attach(runner.RunInfo) runner.Attachment` is asked about each run before
+  it resumes or is given up; return the sink, a context for billing, or
+  `Abandon: "<reason>"` to decline it (for example when the agent that
+  started it is gone). Maestro cannot tell whether a run was started from
+  inside another run; the host decides that from the target.
+
+The notification payload carries `run_id` and, for a resumed run, `resumes`;
+a run that finished after resuming says
+`Resumed <n> time(s) after an interruption.` in its notification.
 
 While a run or dispatch is in progress, in any process, `project_rename` and
 `project_delete` refuse with `cannot rename project: a run or dispatch is in

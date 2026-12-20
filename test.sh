@@ -3136,6 +3136,78 @@ if [ "$PRESERVE_TEST_DIR" = false ]; then
 fi
 
 #===============================================================================
+# SECTION 16.6: Interrupted Runs (stand-alone)
+#===============================================================================
+# A run left by a Maestro process that stopped (a run record whose lock nobody
+# holds) shows in task_status as interrupted and is continued by task_run.
+# Each tool call here starts a new stand-alone process, which marks such runs
+# interrupted at start-up and never resumes them by itself.
+
+if [ "$MODE" != "host" ]; then
+print_subsection "16.6 Interrupted Runs"
+
+RECOVER_PROJECT="recover-test"
+cleanup_silent "project_delete" "{\"name\":\"$RECOVER_PROJECT\"}"
+run_test "16.6.1 Create project" \
+    "project_create" \
+    "{\"name\":\"$RECOVER_PROJECT\",\"title\":\"Recovery Test\",\"disclaimer_template\":\"none\"}" \
+    "\"name\":\"$RECOVER_PROJECT\""
+run_test "16.6.2 Create task set" \
+    "taskset_create" \
+    "{\"project\":\"$RECOVER_PROJECT\",\"path\":\"main\",\"title\":\"Main\",\"skip_validation\":true}" \
+    '"path":"main"'
+run_test "16.6.3 Create task" \
+    "task_create" \
+    "{\"project\":\"$RECOVER_PROJECT\",\"path\":\"main\",\"title\":\"Task\",\"llm_model_id\":\"test-success\",\"prompt\":\"Test prompt\"}" \
+    '"title":"Task"'
+
+# The record of a run whose process was killed.
+RECOVER_RUNS="$TEST_DATA/projects/$RECOVER_PROJECT/runs"
+mkdir -p "$RECOVER_RUNS"
+printf '%s\n' "{\"id\":\"dead0001-run\",\"kind\":\"run\",\"project\":\"$RECOVER_PROJECT\",\"task_sets\":[\"main\"],\"state\":\"running\",\"resumes\":0,\"started_at\":\"2026-01-01T00:00:00Z\",\"last_started_at\":\"2026-01-01T00:00:00Z\"}" > "$RECOVER_RUNS/dead0001-run.json"
+: > "$RECOVER_RUNS/dead0001-run.lock"
+
+run_test "16.6.4 task_status shows the run interrupted" \
+    "task_status" \
+    "{\"project\":\"$RECOVER_PROJECT\"}" \
+    '"state":"interrupted"'
+run_test "16.6.5 task_status gives the reason" \
+    "task_status" \
+    "{\"project\":\"$RECOVER_PROJECT\"}" \
+    '"reason":"automatic resume is off; call task_run to continue"'
+run_test "16.6.6 The interrupted run does not block task_run" \
+    "task_run" \
+    "{\"project\":\"$RECOVER_PROJECT\"}" \
+    '"tasks_found":1'
+
+echo "  16.6.7 task_run finished the task and the interrupted run is gone"
+RECOVER_STATUS=""
+for i in $(seq 1 60); do
+    RECOVER_STATUS=$(call_tool "task_status" "{\"project\":\"$RECOVER_PROJECT\"}")
+    if printf '%s\n' "$RECOVER_STATUS" | grep -q '"done":1' && ! printf '%s\n' "$RECOVER_STATUS" | grep -q '"runs"'; then
+        break
+    fi
+    sleep 1
+done
+if printf '%s\n' "$RECOVER_STATUS" | grep -q '"done":1' && ! printf '%s\n' "$RECOVER_STATUS" | grep -q '"runs"' && [ ! -e "$RECOVER_RUNS/dead0001-run.json" ]; then
+    echo "    ${GREEN}PASS${NC}: task done, no runs listed, record removed"
+    PASS_COUNT=$((PASS_COUNT + 1))
+else
+    echo "    ${RED}FAIL${NC}: status $RECOVER_STATUS"
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+fi
+
+run_test "16.6.8 The project log says the run was superseded" \
+    "project_log_get" \
+    "{\"project\":\"$RECOVER_PROJECT\"}" \
+    'Interrupted run dead0001 superseded by a new run'
+
+if [ "$PRESERVE_TEST_DIR" = false ]; then
+    cleanup_silent "project_delete" "{\"name\":\"$RECOVER_PROJECT\"}"
+fi
+fi
+
+#===============================================================================
 # SECTION 17: Report Tools
 #===============================================================================
 

@@ -44,6 +44,25 @@ func Take(path string, fileMode fs.FileMode) (*flock.Flock, error) {
 	return lock, nil
 }
 
+// TryTake is Take without waiting: it returns a nil lock and no error when
+// another open file holds the lock.
+func TryTake(path string, fileMode fs.FileMode) (*flock.Flock, error) {
+	f, err := global.OpenFileExact(path, os.O_RDONLY|os.O_CREATE, fileMode)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create lock file %s: %w", path, err)
+	}
+	_ = f.Close()
+	lock := flock.New(path, flock.SetPermissions(fileMode))
+	locked, err := lock.TryLock()
+	if err != nil {
+		return nil, fmt.Errorf("failed to acquire lock %s: %w", path, err)
+	}
+	if !locked {
+		return nil, nil
+	}
+	return lock, nil
+}
+
 // LockStart takes the start lock of the project in projectDir, creating its
 // runs directory (never the project directory) if needed. Like the task set
 // locks, start.lock is never removed. If the project directory is missing,

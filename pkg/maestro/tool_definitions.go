@@ -791,7 +791,7 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 		},
 		{
 			Name:        global.ToolTaskStatus,
-			Description: "Get current status of tasks in a project, including counts by status and whether a run is in progress.",
+			Description: "Get current status of tasks in a project, including counts by status, whether a run is in progress, and any interrupted runs (under runs) with the reason and what to do.",
 			Parameters: []toolspec.Parameter{
 				{Name: "project", Type: "string", Description: "Project name", Required: false},
 				{Name: "path", Type: "string", Description: "Task set path prefix to filter (optional)", Required: false},

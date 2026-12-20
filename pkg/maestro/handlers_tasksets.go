@@ -767,7 +767,10 @@ func (p *Provider) handleTaskDispatch(call *toolspec.ToolCall) (*toolspec.Result
 		Billing:                billing,
 	}
 
-	result, err := p.runner.RunDispatch(call.Ctx, dispatchReq, completionSink(call))
+	target, sink, confirm := p.completionFor(call)
+	dispatchReq.Target, dispatchReq.ConfirmDelivery = target, confirm
+
+	result, err := p.runner.RunDispatch(call.Ctx, dispatchReq, sink)
 	if err != nil {
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}

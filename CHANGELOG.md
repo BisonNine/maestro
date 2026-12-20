@@ -32,7 +32,36 @@ starts with 0.5.16; earlier versions are not recorded here.
   `task_status` fail with `cannot check run lock <path>: <cause>`.
   Embedding hosts:
   `RunRequest` and `DispatchRequest` gain a `Target` field (opaque data
-  stored in the record), not used yet.
+  stored in the record and given back by `Recover`).
+- `task_status` lists the project's interrupted and resuming runs under
+  `runs` (omitted when there are none): `id`, `kind`, `path`, `state`
+  (`running`, `resume_pending`, or `interrupted`), `resumes`,
+  `max_resumes`, `interrupted_at`, `next_resume_at`, `reason`, and
+  `in_flight`. A run is interrupted when the process running it stopped
+  (a restart or crash).
+- Completion notifications carry `run_id` and, for a run that was resumed,
+  `resumes`; their text then adds `Resumed <n> time(s) after an
+  interruption.` A run given up after too many interruptions sends one
+  notification with event `interrupted`, `error_code` `run_interrupted`,
+  and the reason, telling the model to call `task_run` to continue.
+- Embedding hosts: restart recovery. `Runner.Recover(RecoverOptions)`
+  finds interrupted runs; with `Resume: true` it resumes them with their
+  original caller (up to `MaxResumes`, default 3, then gives up and tells
+  the caller), waits out `ResumeDelay` after a run's last start, and asks
+  the host through `Attach` for each run's sink, context, or a reason to
+  abandon it. A host must call `Recover` to get any resume; a host that
+  does nothing gets no resume and no start-up marking.
+- Embedding hosts: confirmed delivery. `HostDeps.CompletionTarget` gives the
+  target stored with each run; with `HostDeps.Deliver` set too, completion
+  notifications go to `Deliver` as a `maestro.Delivery` (project, run id,
+  task-set path, target, result) instead of `call.Notify`, and the run's
+  record stays, in state `awaiting_delivery`, until the host confirms each
+  task set with `Runner.Delivered(project, runID, path)`. After a restart,
+  `Recover` hands over again exactly the unconfirmed notifications.
+  `RunRequest.ConfirmDelivery`, `DispatchRequest.ConfirmDelivery`, and
+  `maestro.CompletionSink` give the same to hosts calling the runner
+  directly. While a run awaits delivery, `project_rename` and
+  `project_delete` refuse as for a run in progress.
 - Arguments the tools already accepted are now declared in their schemas, so
   clients and models can discover them: `items` on `list_create` (initial
   items; an item without an `id` gets one as `list_item_add` assigns it),
@@ -59,6 +88,25 @@ starts with 0.5.16; earlier versions are not recorded here.
   progress in the project, in any process: `cannot rename project: a run or
   dispatch is in progress for project: <name>` (or `cannot delete project:
   …`). Before, the project could be moved or removed under a running run.
+- Stand-alone Maestro marks interrupted runs at start-up (`task_status`
+  shows `state` `interrupted` with the reason `automatic resume is off;
+  call task_run to continue`) and never resumes them itself. A `task_run`
+  whose path covers every task set of an interrupted run replaces it: its
+  record is removed, the project log says `Interrupted run <id> superseded
+  by a new run`, and the new run also reports on the old run's task sets.
+  This also happens in a host that does not call `Recover`.
+- A model call cut off by a restart no longer counts against `max_worker`
+  or `max_qa`: when an interrupted run is first noticed (by `Recover` or by
+  a superseding `task_run`), the worker, QA, or revision call that was out
+  and whose result was not saved is given back, and the project log says
+  `Task <n>: interrupted during <its worker call | QA | a revision>; the
+  attempt is not counted`. A saved result is never given back.
+- A run whose pre-flight check fails now sends its completion notification,
+  with event `failed`, `error_code` `preflight_failed`, and the reason.
+  Before, the caller was never told.
+- After a QA verdict `fail` with QA calls left, the task's work status is
+  `waiting` (a revision is pending) instead of `done` until the revision is
+  saved. `task_status` counts such a task as waiting.
 - Updated the agent SDK (`go.bison9.com/agent`) to v0.2.9 and
   `github.com/mark3labs/mcp-go` to v1.10.0.
 
@@ -125,3 +173,10 @@ starts with 0.5.16; earlier versions are not recorded here.
   yet, or not enabled. To make that possible, report templates get a new
   value, `_qa_enabled` (true when the task has QA enabled), beside
   `_qa_verdict`. Templates copied from the old default need the same change.
+- A task interrupted during QA (by a restart or crash) was left with QA
+  status `processing` and never finished; a later `task_run` skipped it
+  because its work was `done`. Such a task now runs QA again. This needs
+  the run record, so it applies to runs started by this version.
+- A task interrupted during the revision that a QA verdict `fail` asked for
+  looked finished (work `done`) and was never revised. The revision now
+  runs when the run is resumed or re-run.
