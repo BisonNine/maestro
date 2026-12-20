@@ -27,7 +27,10 @@ starts with 0.5.16; earlier versions are not recorded here.
   running it keeps locked. Both are removed when the run ends, however it
   ends. A record left by a process that was killed stays on disk and does
   not block new runs. The directory also holds an empty `start.lock`. It is
-  managed by Maestro and is safe to leave alone. Embedding hosts:
+  managed by Maestro and is safe to leave alone. If a run's lock file
+  cannot be checked (for example it is not readable), `task_run` and
+  `task_status` fail with `cannot check run lock <path>: <cause>`.
+  Embedding hosts:
   `RunRequest` and `DispatchRequest` gain a `Target` field (opaque data
   stored in the record), not used yet.
 - Arguments the tools already accepted are now declared in their schemas, so
@@ -48,6 +51,13 @@ starts with 0.5.16; earlier versions are not recorded here.
   running that project (two client sessions, or a host and a stand-alone
   server). Before, each process checked only its own runs, so both could run
   the same tasks at once. `task_dispatch` is not affected.
+- `task_status` reports `run_in_progress: true` also when the run is in
+  another Maestro process sharing the base directory, matching `task_run`.
+  A dispatch alone still does not count.
+- `project_rename` and `project_delete` refuse while a run or dispatch is in
+  progress in the project, in any process: `cannot rename project: a run or
+  dispatch is in progress for project: <name>` (or `cannot delete project:
+  …`). Before, the project could be moved or removed under a running run.
 - Updated the agent SDK (`go.bison9.com/agent`) to v0.2.9 and
   `github.com/mark3labs/mcp-go` to v1.10.0.
 
@@ -84,4 +94,9 @@ starts with 0.5.16; earlier versions are not recorded here.
   re-run from a new session) and whose QA or revision ran later lost the
   worker's prompt and response from the `history` of its result file
   (`results/<uuid>.json`): the QA and revision steps replaced the history
-  with only their own entries. The history on file is now kept and added to.
+  with only their own entries. The history on file is now kept and added
+  to, and it wins over an older copy a process still holds from an earlier
+  pass over the task.
+- After `taskset_reset` with `delete_results`, a re-run in the same session
+  carried the earlier execution's history into the new result file. A task
+  starting a new execution now starts a new history.

@@ -445,7 +445,7 @@ Projects are where active work happens with full lifecycle support.
     runs/                 # Runs in progress (see "Run Records" in section 11)
       <run-id>.json           # Record of one run or dispatch
       <run-id>.lock           # Held by the process running it
-      start.lock              # Serialises the start of runs
+      start.lock              # Serialises starting runs, renames and deletes
 ```
 
 ### Task Result Files
@@ -1069,12 +1069,21 @@ project's `runs/` directory while it is in progress:
 - `<run-id>.lock` is locked by the process running it for as long as the run
   lives. The operating system releases the lock when the process stops, so a
   record whose lock is free belongs to a run that was interrupted.
-- `start.lock` is an empty file that serialises the "already in progress"
-  check between processes. It stays.
+- `start.lock` is an empty file that serialises starting runs and
+  dispatches against each other and against renaming or deleting the
+  project, between processes. It stays.
 
 Both files of a run are removed when it ends, however it ends (completed,
 pre-flight failure, recovery timeout). A record left behind by a process
 that was killed or crashed stays on disk; it does not stop a new `task_run`.
+
+While a run or dispatch is in progress, in any process, `project_rename` and
+`project_delete` refuse with `cannot rename project: a run or dispatch is in
+progress for project: <name>` (or `cannot delete project: …`). `task_status`
+reports `run_in_progress: true` while a `task_run` is in progress in any
+process (a dispatch alone does not count). If a lock file cannot be checked
+(for example it is not readable), `task_run` and `task_status` fail with
+`cannot check run lock <path>: <cause>` instead of guessing.
 The directory is managed by Maestro and is safe to leave alone; do not edit
 or delete files in it while a run is in progress.
 

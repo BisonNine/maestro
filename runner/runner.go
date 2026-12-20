@@ -646,6 +646,26 @@ func (r *Runner) collectUniqueLLMs(tasks []*global.Task) []string {
 	return llms
 }
 
+// resumeTaskHistory makes the history on file the task's history in memory,
+// for a task re-entering with its work already done. The file is the source
+// of truth: entries this process holds from before the file's last entry are
+// dropped (another process wrote the file since, and its file includes what
+// it needs), while entries recorded after it, which this process has not
+// written yet (a QA attempt that was not saved to the result file), are kept.
+func (r *Runner) resumeTaskHistory(taskUUID string, onFile []global.Message) {
+	history := append([]global.Message(nil), onFile...)
+	var last time.Time
+	if n := len(onFile); n > 0 {
+		last = onFile[n-1].Timestamp
+	}
+	for _, m := range r.getTaskHistory(taskUUID) {
+		if m.Timestamp.After(last) {
+			history = append(history, m)
+		}
+	}
+	r.taskHistory.Store(taskUUID, history)
+}
+
 // getTaskHistory retrieves accumulated history for a task
 func (r *Runner) getTaskHistory(taskUUID string) []global.Message {
 	if existing, ok := r.taskHistory.Load(taskUUID); ok {
@@ -719,8 +739,16 @@ func (r *Runner) GetTaskStatus(project, path, taskType string) (*TaskStatusResul
 		}
 	}
 
-	// Check if a run is in progress
+	// Check if a run is in progress: in this runner, or in any process
+	// sharing the directory (a live run record), as task_run checks.
 	_, runInProgress := r.runningProjects.Load(project)
+	if !runInProgress {
+		live, err := r.liveRun(project)
+		if err != nil {
+			return nil, err
+		}
+		runInProgress = live
+	}
 	result.RunInProgress = runInProgress
 
 	return result, nil
@@ -1483,12 +1511,10 @@ func (r *Runner) executeTask(ctx context.Context, project, path string, task *gl
 			r.logToProject(project, fmt.Sprintf("Task %d: Work already completed, checking QA", task.ID))
 
 			// The QA and revision writers replace the result file's history
-			// with this process's. When the work was done by another process
-			// (a restart, a re-run in a new session), start from the history
-			// already on file so the worker's prompt and response are kept.
-			if len(existingResult.History) > 0 {
-				r.taskHistory.LoadOrStore(task.UUID, existingResult.History)
-			}
+			// with this process's, so start from the history on file: another
+			// process may have done the work, or later steps, since this one
+			// last touched the task.
+			r.resumeTaskHistory(task.UUID, existingResult.History)
 
 			// Update local task with the response for QA
 			task.Work.Status = global.ExecutionStatusDone
@@ -1526,6 +1552,11 @@ func (r *Runner) executeTask(ctx context.Context, project, path string, task *gl
 	// Update task metadata but keep status as 'waiting' until fully complete
 	// This ensures restarts will pick up interrupted tasks
 	r.logger.Infof("Task %d: Updating task metadata (status stays waiting until complete)", task.ID)
+	if task.Work.Invocations == 0 {
+		// A new execution (a new task, or one that was reset): history kept
+		// in memory from an earlier execution is not part of it.
+		r.taskHistory.Delete(task.UUID)
+	}
 	now := time.Now()
 	task.Work.Invocations++
 	task.Work.LastAttemptAt = &now

@@ -10,9 +10,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -40,7 +42,7 @@ type stageDispatcher struct {
 	unavailable bool          // TestLLM reports the model unavailable
 	testLLMErr  error         // TestLLM fails with this error
 	recovery    *config.LLMRecoveryConfig
-	onCall      func(stage string) // called at the start of every task call, if set
+	onCall      func(stage, prompt string) // called at the start of every task call, if set
 
 	mu         sync.Mutex
 	qaVerdicts []string
@@ -61,7 +63,7 @@ func stageOf(prompt string) string {
 func (d *stageDispatcher) Dispatch(_ context.Context, req *llm.DispatchRequest) (*llm.DispatchResult, error) {
 	stage := stageOf(req.Prompt)
 	if stage != "probe" && d.onCall != nil {
-		d.onCall(stage)
+		d.onCall(stage, req.Prompt)
 	}
 	if stage == d.panicAt {
 		panic("simulated dispatcher panic")
@@ -428,40 +430,76 @@ func TestRunRecord_RemovedOnEveryExit(t *testing.T) {
 	}
 }
 
-// TestRunRecord_ParallelWorkers: workers running at once share one record;
-// each sees its own task in flight, and the record goes when they are done.
+// TestRunRecord_ParallelWorkers: workers running at once share one record.
+// The first two worker calls wait for each other, so they are provably out
+// together, and both must then be in the record; every call finds its own
+// task in flight at its own stage. The record goes when they are done.
 func TestRunRecord_ParallelWorkers(t *testing.T) {
 	d := newStageDispatcher("")
-	d.qaVerdicts = []string{"fail", "fail", "fail"}
+	d.qaVerdicts = []string{"fail"} // one task is revised
 	tr := newRecordRunner(t, t.TempDir(), d, "")
+	uuidOf := make(map[string]string) // "[task-N]" -> task uuid
 	for i := 0; i < 6; i++ {
-		addTask(t, tr, "", true)
+		tag := fmt.Sprintf("[task-%d]", i)
+		task, err := tr.tasks.CreateTask(recProject, "main", "Task", "",
+			&global.WorkExecution{Prompt: "Do the work " + tag},
+			&global.QAExecution{Enabled: true, Prompt: "Review " + tag})
+		if err != nil {
+			t.Fatalf("create task: %v", err)
+		}
+		uuidOf[tag] = task.UUID
 	}
+	tagRe := regexp.MustCompile(`\[task-\d+\]`)
 
 	var mu sync.Mutex
-	maxInFlight := 0
-	d.onCall = func(stage string) {
-		data, err := os.ReadFile(filepath.Join(tr.runsDir(recProject), onlyRecordID(t, tr)+global.RunRecordSuffix))
-		if err != nil {
-			t.Errorf("read record during %s: %v", stage, err)
+	workersArrived := 0
+	together := make(chan struct{})
+	overlapSeen := 0
+	d.onCall = func(stage, prompt string) {
+		uuid := uuidOf[tagRe.FindString(prompt)]
+		if uuid == "" {
+			t.Errorf("%s call without a task tag", stage)
 			return
 		}
-		var rec RunRecord
-		if err := json.Unmarshal(data, &rec); err != nil {
-			t.Errorf("parse record during %s: %v", stage, err)
-			return
-		}
-		found := false
-		for _, s := range rec.InFlight {
-			found = found || s == stage
-		}
-		if !found {
-			t.Errorf("record in flight %v lacks a %s call", rec.InFlight, stage)
-		}
+
+		// The first two worker calls meet here.
 		mu.Lock()
-		maxInFlight = max(maxInFlight, len(rec.InFlight))
+		waitForOther := false
+		if stage == global.RunStageWorker && workersArrived < 2 {
+			workersArrived++
+			waitForOther = true
+			if workersArrived == 2 {
+				close(together)
+			}
+		}
 		mu.Unlock()
-		time.Sleep(5 * time.Millisecond) // let the other worker overlap
+		if waitForOther {
+			select {
+			case <-together:
+			case <-time.After(10 * time.Second):
+				t.Error("the first two worker calls never ran at the same time")
+				return
+			}
+		}
+
+		rec := readRecord(t, tr)
+		if rec == nil {
+			return
+		}
+		if got := rec.InFlight[uuid]; got != stage {
+			t.Errorf("%s call of task %s: record has it in flight as %q (in flight: %v)", stage, uuid, got, rec.InFlight)
+		}
+		if waitForOther {
+			if len(rec.InFlight) != 2 {
+				t.Errorf("two worker calls out together, record has in flight %v", rec.InFlight)
+			}
+			mu.Lock()
+			overlapSeen++
+			mu.Unlock()
+		}
+		if len(rec.InFlight) > 2 {
+			t.Errorf("record has %d calls in flight, more than max_concurrent 2: %v", len(rec.InFlight), rec.InFlight)
+		}
 	}
 
 	parallel := true
@@ -471,9 +509,34 @@ func TestRunRecord_ParallelWorkers(t *testing.T) {
 	tr.Wait()
 
 	wantNoRunFiles(t, tr)
-	if maxInFlight < 1 || maxInFlight > 2 {
-		t.Errorf("at most %d call(s) were in flight at once, want 1 or 2 (max_concurrent 2)", maxInFlight)
+	if overlapSeen != 2 {
+		t.Errorf("%d worker call(s) checked the record while overlapping, want 2", overlapSeen)
 	}
+	for tag, uuid := range uuidOf {
+		if got := getTaskIn(t, tr, uuid); got.Work.Status != global.ExecutionStatusDone {
+			t.Errorf("task %s ended %s, want done", tag, got.Work.Status)
+		}
+	}
+}
+
+// readRecord reads the one run record, for use off the test goroutine (it
+// reports with Errorf and returns nil on failure).
+func readRecord(t *testing.T, tr *testRunner) *RunRecord {
+	id := onlyRecordID(t, tr)
+	if id == "" {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(tr.runsDir(recProject), id+global.RunRecordSuffix))
+	if err != nil {
+		t.Errorf("read record: %v", err)
+		return nil
+	}
+	var rec RunRecord
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Errorf("parse record: %v", err)
+		return nil
+	}
+	return &rec
 }
 
 // onlyRecordID returns the id of the one run record, for use off the test

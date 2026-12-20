@@ -9,6 +9,7 @@ package runner
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,7 +30,9 @@ const (
 // TestRunRecordHelperProcess is not a test: run by TestRunRecord_ProcessKilled
 // in a child process, it starts a run on the parent's directory whose model
 // call at the given stage never returns, writes the signal file once that
-// call is out, and waits to be killed.
+// call is out, and waits to be killed. It exits by itself when its standard
+// input, a pipe from the parent, reaches end of file: the parent has gone
+// (killed by a test timeout, say) and nobody will kill it.
 func TestRunRecordHelperProcess(t *testing.T) {
 	dir := os.Getenv(helperDirEnv)
 	if dir == "" {
@@ -47,7 +50,8 @@ func TestRunRecordHelperProcess(t *testing.T) {
 	if _, err := tr.Run(context.Background(), &global.RunRequest{Project: recProject}, nil); err != nil {
 		t.Fatalf("helper Run: %v", err)
 	}
-	time.Sleep(time.Hour) // until killed
+	_, _ = io.Copy(io.Discard, os.Stdin) // until killed, or the parent dies
+	os.Exit(0)
 }
 
 // TestRunRecord_ProcessKilled: while another process runs a project, a run
@@ -64,6 +68,10 @@ func TestRunRecord_ProcessKilled(t *testing.T) {
 			signal := filepath.Join(t.TempDir(), "blocked")
 			cmd := exec.Command(os.Args[0], "-test.run=^TestRunRecordHelperProcess$", "-test.count=1")
 			cmd.Env = append(os.Environ(), helperDirEnv+"="+dir, helperStageEnv+"="+stage, helperSignalEnv+"="+signal)
+			// Held open while this process lives; the helper exits at its EOF.
+			if _, err := cmd.StdinPipe(); err != nil {
+				t.Fatalf("helper stdin: %v", err)
+			}
 			if err := cmd.Start(); err != nil {
 				t.Fatalf("start helper: %v", err)
 			}

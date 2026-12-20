@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 
 	"go.bison9.com/maestro/global"
+	"go.bison9.com/maestro/internal/runlock"
 	"go.bison9.com/maestro/llm"
 )
 
@@ -70,34 +71,28 @@ func (r *Runner) runsDir(project string) string {
 	return filepath.Join(r.config.ProjectsDir(), project, global.RunsDir)
 }
 
-// startRun creates the record for a new run and takes its lock. For a run
-// (not a dispatch) it first checks, under a project-wide start lock, that no
-// other live run exists for the project, and returns errRunInProgress if one
-// does. ID, State and the start times are filled in here.
+// startRun creates the record for a new run or dispatch and takes its lock,
+// under the project's start lock. The start lock makes "no live run" and
+// "create my record" one step for every process sharing the directory, and
+// keeps a project from being renamed or deleted in between (see
+// projects.Service.Rename). For a run (not a dispatch) it returns
+// errRunInProgress if another live run exists for the project. ID, State and
+// the start times are filled in here.
 func (r *Runner) startRun(rec RunRecord) (*activeRun, error) {
 	dir := r.runsDir(rec.Project)
-	if err := global.MkdirAllExact(dir, r.config.DirMode()); err != nil {
-		return nil, fmt.Errorf("failed to create runs directory: %w", err)
+	startLock, err := runlock.LockStart(filepath.Dir(dir), r.config.DirMode(), r.config.FileMode())
+	if err != nil {
+		return nil, err
 	}
+	defer func() { _ = startLock.Unlock() }()
 
 	if rec.Kind == global.RunKindRun {
-		// The start lock makes "no live run" and "create my record" one step
-		// for every process sharing the directory. Like the task set locks it
-		// is never removed (see tasks.Service.withLock).
-		startLock, err := r.takeFileLock(filepath.Join(dir, global.RunStartLockName))
+		live, err := r.liveRun(rec.Project)
 		if err != nil {
 			return nil, err
 		}
-		defer func() { _ = startLock.Unlock() }()
-
-		runs, err := r.scanRunRecords(rec.Project)
-		if err != nil {
-			return nil, err
-		}
-		for _, s := range runs {
-			if s.Live && s.Record.Kind == global.RunKindRun {
-				return nil, errRunInProgress
-			}
+		if live {
+			return nil, errRunInProgress
 		}
 	}
 
@@ -118,7 +113,7 @@ func (r *Runner) startRun(rec RunRecord) (*activeRun, error) {
 	}
 	// Lock first, record second: a record never exists without its lock
 	// having been taken, so a record without a held lock is always a dead run.
-	lock, err := r.takeFileLock(ar.lockPath)
+	lock, err := runlock.Take(ar.lockPath, r.config.FileMode())
 	if err != nil {
 		return nil, err
 	}
@@ -131,30 +126,26 @@ func (r *Runner) startRun(rec RunRecord) (*activeRun, error) {
 	return ar, nil
 }
 
-// takeFileLock creates path with the configured file mode (flock would use
-// the umask) and takes an exclusive lock on it, waiting if needed.
-func (r *Runner) takeFileLock(path string) (*flock.Flock, error) {
-	f, err := global.OpenFileExact(path, os.O_RDONLY|os.O_CREATE, r.config.FileMode())
-	if err != nil {
-		return nil, fmt.Errorf("failed to create lock file: %w", err)
-	}
-	_ = f.Close()
-	lock := flock.New(path, flock.SetPermissions(r.config.FileMode()))
-	if err := lock.Lock(); err != nil {
-		return nil, fmt.Errorf("failed to acquire lock %s: %w", filepath.Base(path), err)
-	}
-	return lock, nil
-}
-
-// write saves the record atomically. The caller holds ar.mu, or owns ar
-// exclusively (startRun).
+// write saves the record atomically (a temporary file renamed into place).
+// Unlike global.AtomicWrite it never creates a directory: if the runs
+// directory has vanished mid-run, the write fails rather than leaving a stray
+// project directory behind. The caller holds ar.mu, or owns ar exclusively
+// (startRun).
 func (ar *activeRun) write() error {
 	data, err := json.MarshalIndent(ar.rec, "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to marshal run record: %w", err)
 	}
-	cfg := ar.runner.config
-	if err := global.AtomicWrite(ar.recordPath, data, cfg.DirMode(), cfg.FileMode()); err != nil {
+	tmp := ar.recordPath + ".tmp"
+	if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to write run record: %w", err)
+	}
+	if err := global.WriteFileExact(tmp, data, ar.runner.config.FileMode()); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("failed to write run record: %w", err)
+	}
+	if err := os.Rename(tmp, ar.recordPath); err != nil {
+		_ = os.Remove(tmp)
 		return fmt.Errorf("failed to write run record: %w", err)
 	}
 	return nil
@@ -231,8 +222,9 @@ type scannedRun struct {
 
 // scanRunRecords reads a project's run records and tells live runs from dead
 // ones: a dead run's lock can be taken, because the process that held it has
-// gone. Locks taken to check are released before returning. Unreadable
-// records are logged and skipped.
+// gone. Locks taken to check are released before returning. A lock that
+// cannot be checked is an error naming the file; unreadable records are
+// logged and skipped.
 func (r *Runner) scanRunRecords(project string) ([]scannedRun, error) {
 	dir := r.runsDir(project)
 	entries, err := os.ReadDir(dir)
@@ -250,12 +242,9 @@ func (r *Runner) scanRunRecords(project string) ([]scannedRun, error) {
 			continue
 		}
 		recordPath := filepath.Join(dir, name)
-		lockPath := strings.TrimSuffix(recordPath, global.RunRecordSuffix) + global.RunLockSuffix
-
-		live, err := lockHeld(lockPath)
+		live, err := runlock.Held(runlock.LockPath(recordPath))
 		if err != nil {
-			r.logger.Warnf("Run record %s: cannot check its lock, treating it as live: %v", name, err)
-			live = true
+			return nil, err
 		}
 
 		// Read after the lock check: a run that ended in between has removed
@@ -277,22 +266,19 @@ func (r *Runner) scanRunRecords(project string) ([]scannedRun, error) {
 	return runs, nil
 }
 
-// lockHeld reports whether another open file holds the lock on path. A
-// missing lock file is not held. The file is never created here.
-func lockHeld(path string) (bool, error) {
-	lock := flock.New(path, flock.SetFlag(os.O_RDONLY))
-	locked, err := lock.TryLock()
+// liveRun reports whether a run (not a dispatch) of the project is
+// live in any process, this one included.
+func (r *Runner) liveRun(project string) (bool, error) {
+	runs, err := r.scanRunRecords(project)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
 		return false, err
 	}
-	if locked {
-		_ = lock.Unlock()
-		return false, nil
+	for _, s := range runs {
+		if s.Live && s.Record.Kind == global.RunKindRun {
+			return true, nil
+		}
 	}
-	return true, nil
+	return false, nil
 }
 
 // activeRunKey carries the live run's record through the context, down to the
