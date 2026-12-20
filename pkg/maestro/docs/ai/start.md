@@ -225,6 +225,8 @@ Maestro provides tools for managing and testing LLMs:
 
 **Pre-flight Check**: Before `task_run` executes any tasks, Maestro tests all LLMs that will be used (worker + QA LLMs). If any LLM is unavailable, execution fails fast before wasting time or resources.
 
+**One run per project**: Only one `task_run` can be in progress for a project, even across separate Maestro sessions. A second call answers `a run is already in progress for project: <name>`; check progress with `task_status` instead of calling `task_run` again. `task_dispatch` is not limited.
+
 ```
 # Test if an LLM is available before starting a long run
 llm_test(llm_id="claude")   # Claude Code (Anthropic)

@@ -86,6 +86,7 @@ The system organizes information into exactly three domains with distinct purpos
 │       │   ├── analysis-security.json
 │       │   └── qa.json
 │       ├── results/        # Task execution results
+│       ├── runs/           # Records of runs in progress (see Run Records)
 │       └── reports/        # Auto-generated reports (append-only)
 │           └── 20251219-1234-Security-Audit-Report.md
 ├── config.json             # Configuration file
@@ -441,6 +442,10 @@ Projects are where active work happens with full lifecycle support.
       qa.json                 # Task set at path "qa"
     results/              # Task execution results
       <uuid>.json             # Complete task result with history
+    runs/                 # Runs in progress (see "Run Records" in section 11)
+      <run-id>.json           # Record of one run or dispatch
+      <run-id>.lock           # Held by the process running it
+      start.lock              # Serialises the start of runs
 ```
 
 ### Task Result Files
@@ -1047,6 +1052,31 @@ The runner assembles the full prompt as:
 - When `parallel=false` (default), tasks run sequentially with dependency assumptions
 - The `parallel` setting can be overridden at runtime: `task_run(..., parallel="true")`
 - Rate limiting prevents API overload
+- One `task_run` per project at a time, across every Maestro process that shares
+  the base directory: while a run is in progress, another `task_run` on the same
+  project answers `a run is already in progress for project: <name>`.
+  `task_dispatch` is not limited and runs beside a run.
+
+### Run Records
+
+Every run started by `task_run` and every `task_dispatch` has a record in the
+project's `runs/` directory while it is in progress:
+
+- `<run-id>.json` holds the run's request (kind `run` or `dispatch`, path, type,
+  parallel, billing), the task sets it will report on, when it started, and
+  `in_flight`: each task whose model call is out at that moment, with its
+  stage (`worker`, `qa` or `revision`).
+- `<run-id>.lock` is locked by the process running it for as long as the run
+  lives. The operating system releases the lock when the process stops, so a
+  record whose lock is free belongs to a run that was interrupted.
+- `start.lock` is an empty file that serialises the "already in progress"
+  check between processes. It stays.
+
+Both files of a run are removed when it ends, however it ends (completed,
+pre-flight failure, recovery timeout). A record left behind by a process
+that was killed or crashed stays on disk; it does not stop a new `task_run`.
+The directory is managed by Maestro and is safe to leave alone; do not edit
+or delete files in it while a run is in progress.
 
 ### Round-Robin Execution Model
 

@@ -8,6 +8,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -778,21 +779,46 @@ func (r *Runner) Run(ctx context.Context, req *global.RunRequest, notify Complet
 		}
 	}
 
-	// Check if a run is already in progress
-	_, alreadyRunning := r.runningProjects.LoadOrStore(req.Project, true)
-	if alreadyRunning {
-		return &global.RunResult{
-			Project:    req.Project,
-			Path:       req.Path,
-			TasksFound: 0,
-			Message:    fmt.Sprintf("a run is already in progress for project: %s", req.Project),
-		}, nil
+	// Check if a run is already in progress: in this runner, then in any
+	// process sharing the directory (a live run record).
+	alreadyRunning := &global.RunResult{
+		Project:    req.Project,
+		Path:       req.Path,
+		TasksFound: 0,
+		Message:    fmt.Sprintf("a run is already in progress for project: %s", req.Project),
 	}
+	if _, inThisRunner := r.runningProjects.LoadOrStore(req.Project, true); inThisRunner {
+		return alreadyRunning, nil
+	}
+	run, err := r.startRun(RunRecord{
+		Kind:        global.RunKindRun,
+		Project:     req.Project,
+		Path:        req.Path,
+		Type:        req.Type,
+		Parallel:    req.Parallel,
+		Billing:     billing.explicit,
+		HostBilling: billing.host,
+		Target:      req.Target,
+	})
+	if err != nil {
+		r.runningProjects.Delete(req.Project)
+		if errors.Is(err, errRunInProgress) {
+			return alreadyRunning, nil
+		}
+		return nil, fmt.Errorf("failed to start run: %w", err)
+	}
+	// Every return before the run's goroutine starts ends the run here.
+	launched := false
+	defer func() {
+		if !launched {
+			run.finish()
+			r.runningProjects.Delete(req.Project)
+		}
+	}()
 
 	// List task sets at path (empty means all)
 	taskSetList, err := r.tasks.ListTaskSets(req.Project, req.Path)
 	if err != nil {
-		r.runningProjects.Delete(req.Project)
 		return nil, fmt.Errorf("failed to list task sets: %w", err)
 	}
 
@@ -808,13 +834,12 @@ func (r *Runner) Run(ctx context.Context, req *global.RunRequest, notify Complet
 		}
 	}
 	if len(templateErrors) > 0 {
-		r.runningProjects.Delete(req.Project)
 		return nil, fmt.Errorf("template validation failed:\n  - %s", strings.Join(templateErrors, "\n  - "))
 	}
 
-	// Collect eligible tasks from all task sets
+	// Collect eligible tasks from all task sets, and the task sets they are in
 	var eligibleTasks []*global.Task
-	taskSetPaths := make(map[string]string) // map task UUID to task set path
+	var runTaskSets []string
 
 	for _, taskSet := range taskSetList.TaskSets {
 		for i := range taskSet.Tasks {
@@ -831,7 +856,9 @@ func (r *Runner) Run(ctx context.Context, req *global.RunRequest, notify Complet
 			}
 
 			eligibleTasks = append(eligibleTasks, task)
-			taskSetPaths[task.UUID] = taskSet.Path
+			if n := len(runTaskSets); n == 0 || runTaskSets[n-1] != taskSet.Path {
+				runTaskSets = append(runTaskSets, taskSet.Path)
+			}
 		}
 	}
 
@@ -844,7 +871,6 @@ func (r *Runner) Run(ctx context.Context, req *global.RunRequest, notify Complet
 
 	// If no tasks found, release lock and return
 	if len(eligibleTasks) == 0 {
-		r.runningProjects.Delete(req.Project)
 		result.Message = "no eligible tasks found"
 		return result, nil
 	}
@@ -853,8 +879,9 @@ func (r *Runner) Run(ctx context.Context, req *global.RunRequest, notify Complet
 	// from the caller's cancellation (e.g. the stdio connection closing after the
 	// response is returned) while keeping its values: a host dispatcher relies on
 	// them for orchestration state such as sub-agent recursion depth.
+	run.setTaskSets(runTaskSets)
 	execParams := &runExecutionParams{
-		ctx:           withRunBilling(detachContext(ctx), billing),
+		ctx:           withActiveRun(withRunBilling(detachContext(ctx), billing), run),
 		req:           req,
 		taskSetList:   taskSetList,
 		eligibleTasks: eligibleTasks,
@@ -868,9 +895,12 @@ func (r *Runner) Run(ctx context.Context, req *global.RunRequest, notify Complet
 	result.Message = fmt.Sprintf("%d tasks queued for execution", len(eligibleTasks))
 	snapshot := *result
 	r.activeRuns.Add(1)
+	launched = true
 	go func() {
 		defer r.activeRuns.Done()
 		defer r.runningProjects.Delete(req.Project)
+		// Runs first: the record is gone before the project is free again.
+		defer run.finish()
 		r.executeRun(execParams)
 	}()
 
@@ -1452,6 +1482,14 @@ func (r *Runner) executeTask(ctx context.Context, project, path string, task *gl
 			r.logger.Infof("Task %d: Work already completed (found existing result), checking QA status", task.ID)
 			r.logToProject(project, fmt.Sprintf("Task %d: Work already completed, checking QA", task.ID))
 
+			// The QA and revision writers replace the result file's history
+			// with this process's. When the work was done by another process
+			// (a restart, a re-run in a new session), start from the history
+			// already on file so the worker's prompt and response are kept.
+			if len(existingResult.History) > 0 {
+				r.taskHistory.LoadOrStore(task.UUID, existingResult.History)
+			}
+
 			// Update local task with the response for QA
 			task.Work.Status = global.ExecutionStatusDone
 
@@ -1552,7 +1590,7 @@ func (r *Runner) executeTask(ctx context.Context, project, path string, task *gl
 	r.logger.Infof("Task %d: Dispatching to LLM service", task.ID)
 	r.logLLMDispatch(task.ID, project, path, llmID, len(fullPrompt))
 	llmStartTime := time.Now()
-	dispatchResult, err := r.llm.Dispatch(ctx, dispatchReq)
+	dispatchResult, err := r.dispatchTask(ctx, task.UUID, global.RunStageWorker, dispatchReq)
 
 	// Handle infrastructure errors (command couldn't execute at all)
 	if err != nil {
@@ -2692,7 +2730,7 @@ func (r *Runner) executeQA(ctx context.Context, project, path string, task *glob
 
 	r.logLLMDispatch(task.ID, project, path, qaLLMID, len(qaPrompt))
 	qaLLMStartTime := time.Now()
-	dispatchResult, err := r.llm.Dispatch(ctx, dispatchReq)
+	dispatchResult, err := r.dispatchTask(ctx, task.UUID, global.RunStageQA, dispatchReq)
 	if err != nil {
 		r.recordHistory(project, task.UUID, "system", "error", fmt.Sprintf("QA LLM call failed: %v", err), qaLLMID, task.QA.Invocations)
 		r.logLLMFinish(task.ID, qaLLMID, nil, err.Error())
@@ -3136,7 +3174,7 @@ func (r *Runner) reviseWork(ctx context.Context, project, path string, task *glo
 
 	r.logLLMDispatch(task.ID, project, path, llmID, len(fullPrompt))
 	revisionLLMStartTime := time.Now()
-	dispatchResult, err := r.llm.Dispatch(ctx, dispatchReq)
+	dispatchResult, err := r.dispatchTask(ctx, task.UUID, global.RunStageRevision, dispatchReq)
 	if err != nil {
 		r.recordHistory(project, task.UUID, "system", "error", fmt.Sprintf("Revision LLM call failed: %v", err), llmID, task.Work.Invocations)
 		r.logLLMFinish(task.ID, llmID, nil, err.Error())
@@ -3496,6 +3534,9 @@ type DispatchRequest struct {
 	CallbackURL            string
 	Knowledge              *global.KnowledgeRequest // optional; needs a knowledge source (SetKnowledge)
 	Billing                string                   // optional billing code; empty: the host's (SetHostBilling)
+	// Target is opaque data an embedding host attaches to the dispatch so it
+	// can find the caller again; Maestro stores it in the run record unread.
+	Target json.RawMessage `json:"-"`
 }
 
 // DispatchResult is returned immediately from RunDispatch
@@ -3542,8 +3583,10 @@ func (r *Runner) RunDispatch(ctx context.Context, req *DispatchRequest, notify C
 	// The host's billing code is captured now, on the request's context: the
 	// task runs on a detached context, by when it may have changed.
 	billing := req.Billing
+	hostBilling := ""
 	if billing == "" {
-		billing = r.hostBillingFor(ctx)
+		hostBilling = r.hostBillingFor(ctx)
+		billing = hostBilling
 	}
 
 	// Create the single task
@@ -3575,10 +3618,26 @@ func (r *Runner) RunDispatch(ctx context.Context, req *DispatchRequest, notify C
 		Message:              "Task dispatched and running asynchronously",
 	}
 
+	// Record the dispatch. Unlike a run it is not checked against other live
+	// runs: dispatches run concurrently with runs and with each other.
+	run, err := r.startRun(RunRecord{
+		Kind:        global.RunKindDispatch,
+		Project:     req.Project,
+		Path:        path,
+		Billing:     req.Billing,
+		HostBilling: hostBilling,
+		TaskSets:    []string{path},
+		Target:      req.Target,
+	})
+	if err != nil {
+		_ = r.tasks.DeleteTaskSet(req.Project, path)
+		return nil, fmt.Errorf("failed to start dispatch: %w", err)
+	}
+
 	// Execute asynchronously - does NOT use runningProjects lock so dispatches
 	// run concurrently with regular runs and other dispatches
 	r.activeRuns.Add(1)
-	go r.runDispatchExecution(detachContext(ctx), req, task, path, r.tasks.GetTask, notify)
+	go r.runDispatchExecution(withActiveRun(detachContext(ctx), run), req, task, path, r.tasks.GetTask, notify)
 
 	return result, nil
 }
@@ -3590,6 +3649,7 @@ func (r *Runner) RunDispatch(ctx context.Context, req *DispatchRequest, notify C
 func (r *Runner) runDispatchExecution(ctx context.Context, req *DispatchRequest, task *global.Task, path string,
 	initialLoadTask func(project, taskUUID string) (*global.Task, string, error), notify CompletionSink) {
 	defer r.activeRuns.Done()
+	defer activeRunFrom(ctx).finish()
 
 	// Load the task (fresh from disk)
 	taskInfo, taskSetPath, err := initialLoadTask(req.Project, task.UUID)

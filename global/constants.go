@@ -151,6 +151,17 @@ const (
 	QAVerdictFail     = "fail"     // Work needs revision, send back to worker
 	QAVerdictEscalate = "escalate" // Cannot be resolved by QA, flag for escalation
 
+	// Run Record Constants (projects/<project>/runs/<run-id>.json)
+	RunKindRun       = "run"      // started by task_run
+	RunKindDispatch  = "dispatch" // started by task_dispatch
+	RunStateRunning  = "running"
+	RunStageWorker   = "worker"
+	RunStageQA       = "qa"
+	RunStageRevision = "revision"
+	RunRecordSuffix  = ".json"
+	RunLockSuffix    = ".lock"
+	RunStartLockName = "start.lock" // serialises the cross-process "already running" check
+
 	// Path Constants
 	MaxTaskPathDepth  = 3
 	TaskPathSeparator = "/"
@@ -169,6 +180,7 @@ const (
 	FilesDir        = "files"
 	LogsDir         = "logs"
 	ReportsDir      = "reports"
+	RunsDir         = "runs"
 
 	// List Schema Version
 	ListSchemaVersion = "1.0"
