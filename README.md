@@ -261,6 +261,7 @@ The runner handles rate limiting, retries, and result aggregation automatically.
 
 - `reference/readme.md` - LLM workflow guidance
 - `docs/technical.md` - Full technical reference
+- `CHANGELOG.md` - Changes by version, starting with 0.5.16
 
 ## Development
 

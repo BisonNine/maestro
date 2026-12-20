@@ -2512,6 +2512,7 @@ print_section "SECTION 13: TaskSet & Task Dispatch Tools" "Tools: taskset_create
 # Variables for section 13 tests
 TEST_TASKSET_PATH="test-taskset"
 TEST_TASKSET2_PATH="test-taskset-skip"
+TEST_TASKSET3_PATH="test-taskset-limits"
 TEST_TASK_UUID=""
 
 print_subsection "13.1 taskset_create"
@@ -2545,6 +2546,16 @@ run_test_expect_fail "13.1.6 Error - create duplicate taskset" \
     "taskset_create" \
     "{\"project\":\"$TEST_PROJECT\",\"path\":\"$TEST_TASKSET_PATH\",\"title\":\"Duplicate\"}" \
     "already exists"
+
+run_test "13.1.7 Create taskset with max_worker and max_qa" \
+    "taskset_create" \
+    "{\"project\":\"$TEST_PROJECT\",\"path\":\"$TEST_TASKSET3_PATH\",\"title\":\"Limits TaskSet\",\"max_worker\":4,\"max_qa\":3}" \
+    '"max_worker":4,"max_qa":3'
+
+run_test_expect_fail "13.1.8 Error - create taskset with max_worker above the limit" \
+    "taskset_create" \
+    "{\"project\":\"$TEST_PROJECT\",\"path\":\"limits-too-high\",\"title\":\"Too High\",\"max_worker\":6}" \
+    "max_worker must be at most"
 
 print_subsection "13.2 taskset_get"
 
@@ -2586,6 +2597,21 @@ run_test_expect_fail "13.4.3 Error - update non-existent taskset" \
     "taskset_update" \
     "{\"project\":\"$TEST_PROJECT\",\"path\":\"nonexistent-taskset\",\"title\":\"Won't work\"}" \
     "not found"
+
+run_test "13.4.4 Update max_worker only - max_qa is kept" \
+    "taskset_update" \
+    "{\"project\":\"$TEST_PROJECT\",\"path\":\"$TEST_TASKSET3_PATH\",\"max_worker\":5}" \
+    '"max_worker":5,"max_qa":3'
+
+run_test "13.4.5 Update max_qa only - max_worker is kept" \
+    "taskset_update" \
+    "{\"project\":\"$TEST_PROJECT\",\"path\":\"$TEST_TASKSET3_PATH\",\"max_qa\":1}" \
+    '"max_worker":5,"max_qa":1'
+
+run_test_expect_fail "13.4.6 Error - update max_qa above the limit" \
+    "taskset_update" \
+    "{\"project\":\"$TEST_PROJECT\",\"path\":\"$TEST_TASKSET3_PATH\",\"max_qa\":6}" \
+    "max_qa must be at most"
 
 print_subsection "13.5 task_create"
 
@@ -2730,6 +2756,7 @@ run_test_expect_fail "13.11.3 Error - delete non-existent taskset" \
 
 # Clean up remaining tasksets created in section 13
 cleanup_silent "taskset_delete" "{\"project\":\"$TEST_PROJECT\",\"path\":\"$TEST_TASKSET2_PATH\"}"
+cleanup_silent "taskset_delete" "{\"project\":\"$TEST_PROJECT\",\"path\":\"$TEST_TASKSET3_PATH\"}"
 cleanup_silent "taskset_delete" "{\"project\":\"$TEST_PROJECT\",\"path\":\"dispatch-test\"}"
 cleanup_silent "taskset_delete" "{\"project\":\"$TEST_PROJECT\",\"path\":\"dispatch-cb-test\"}"
 cleanup_silent "taskset_delete" "{\"project\":\"$TEST_PROJECT\",\"path\":\"dispatch-cb-e2e\"}"

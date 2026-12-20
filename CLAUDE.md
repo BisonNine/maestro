@@ -106,7 +106,7 @@ The Makefile is the interface (see `~/.claude/standards/makefile.md`):
 
 ```bash
 make            # run the full test suite, then build ./maestro (only if tests pass)
-make test       # the one gate: govulncheck, go vet, go test -race -count=1, and ./test.sh (452 MCP checks)
+make test       # the one gate: govulncheck, go vet, go test -race -count=1, and ./test.sh (457 MCP checks)
 make build      # build ./maestro at the project root, no tests
 make clean      # remove ./maestro, test artifacts and the Go test cache
 make install    # install ./maestro: /usr/local/bin as root, otherwise ~/bin (must exist)
@@ -154,6 +154,15 @@ The system is designed for LLMs to:
 - `github.com/mark3labs/mcp-go@v0.43.1`: MCP server framework
 - Standard library for file operations, HTTP client, JSON handling
 - No additional external dependencies required
+
+## Changelog
+
+Record every change an operator or integrator can see (tool names,
+parameters and results, config keys and defaults, CLI flags, security
+behaviour, dependency updates) in `CHANGELOG.md` in the same commit. Add it
+under the topmost `## [x.y.z]` section, which matches the version in
+`app/app.go`; there is no `[Unreleased]` section. Headings, in order, with
+empty ones omitted: Security, Added, Changed, Deprecated, Removed, Fixed.
 
 ## Notes
 
