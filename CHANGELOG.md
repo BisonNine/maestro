@@ -120,6 +120,12 @@ starts with 0.5.16; earlier versions are not recorded here.
 
 ### Fixed
 
+- A `task_run` covering several task sets applied the first set's limits
+  (`max_worker`, `max_qa`, `max_retries`) to every task, and sized the LLM
+  call budget from them. Each task now runs under its own task set's limits,
+  and the budget is the sum over the tasks. When the sets' limits differ,
+  the project log's `Run started` line lists them per set (`limits per task
+  set: <path> worker=<n> qa=<n>, …`).
 - **BREAKING:** `list_create` refuses a malformed `items` value with an
   error that names what is wrong, for example `items must be an array of
   objects`, `items[1] must be an object`, or `items[0].tags must be an array

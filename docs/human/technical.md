@@ -687,7 +687,7 @@ Each task has separate Work and QA execution phases:
 }
 ```
 
-**Note**: The `invocations` field tracks the number of LLM calls used. Maximum invocations are controlled by the task set's `limits.max_worker` and `limits.max_qa` fields, which inherit from runner configuration if not set.
+**Note**: The `invocations` field tracks the number of LLM calls used. Maximum invocations are controlled by the task set's `limits.max_worker` and `limits.max_qa` fields, which inherit from runner configuration if not set. A run covering several task sets applies each set's own limits to its tasks.
 
 ### Task History
 
@@ -1301,8 +1301,12 @@ The system distinguishes between **infrastructure errors** and **LLM errors**:
 When `task_run` is invoked, the runner calculates a safety budget to prevent runaway costs:
 
 ```
-budget = task_count × (max_worker + max_qa) × 1.10
+budget = sum over the run's tasks of (max_worker + max_qa if QA is enabled) × 1.10
 ```
+
+Each task counts with the limits of its own task set: a run covering several
+task sets applies each set's `max_worker`, `max_qa` and `max_retries` to that
+set's tasks.
 
 The 10% buffer accounts for retries. If total LLM calls exceed this budget, the runner halts with an error. This prevents infinite loops or misconfigured tasks from causing unexpected costs.
 

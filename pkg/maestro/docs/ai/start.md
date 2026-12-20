@@ -269,7 +269,7 @@ When you have **many similar tasks** that can run independently:
 
 **Worker LLM Configuration**: If a worker task needs to call Maestro tools (create lists, read files, etc.), the LLM must have MCP access to Maestro. Configure command-type LLMs like Claude Code (`claude`), OpenAI Codex (`codex`), or Google Gemini CLI (`gemini`) in headless mode with `--mcp-config` pointing to a Maestro configuration. If the LLM does not have MCP access to Maestro, the task prompt must be self-contained with all necessary context injected upfront.
 
-**Budget Safeguard**: When `task_run` executes, the runner calculates a safety budget: `task_count × (max_worker + max_qa) × 1.10`. This prevents runaway costs from infinite loops or misconfigured tasks. If total LLM calls exceed the budget, execution halts with an error.
+**Budget Safeguard**: When `task_run` executes, the runner calculates a safety budget: for each task, its task set's `max_worker` plus `max_qa` (if QA is enabled), summed and × 1.10. Each task set's limits apply to its own tasks, also when one run covers several sets. This prevents runaway costs from infinite loops or misconfigured tasks. If total LLM calls exceed the budget, execution halts with an error.
 
 **Timeout**: The default LLM call timeout is **10 minutes (600 seconds)**. This is intentionally generous for agentic workflows where the worker LLM may need to make multiple tool calls, read files, and perform complex analysis. **Do not pass `timeout` to `task_run` or `llm_dispatch` unless you have a specific reason to use a non-default value.** Explicitly setting a shorter timeout is a common source of spurious failures.
 

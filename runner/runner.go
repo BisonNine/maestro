@@ -181,15 +181,16 @@ type runBudget struct {
 	bufferPct float64
 }
 
-// newRunBudget calculates an LLM call budget based on tasks and limits
+// newRunBudget calculates an LLM call budget based on tasks and the limits
+// of each task's task set (limitsOf).
 // Formula per task: maxWorker + maxQA (QA calls include revision cycle)
 // Then add a buffer percentage (default 10%)
-func (r *Runner) newRunBudget(tasks []*global.Task, limits global.Limits, bufferPct float64) *runBudget {
-	// Apply defaults if limits are zero
-	limits = limits.WithDefaults()
-
+func (r *Runner) newRunBudget(tasks []*global.Task, limitsOf func(*global.Task) global.Limits, bufferPct float64) *runBudget {
 	var totalCalls int64
 	for _, task := range tasks {
+		// Apply defaults if limits are zero
+		limits := limitsOf(task).WithDefaults()
+
 		// Work phase: up to MaxWorker calls
 		taskCalls := int64(limits.MaxWorker)
 
@@ -999,23 +1000,23 @@ func (r *Runner) executeRun(params *runExecutionParams) {
 // then the tasks, sequentially or in parallel. A failed pre-flight check is
 // returned as the notice for the completion callbacks.
 func (r *Runner) executeEligible(params *runExecutionParams) completionNotice {
-	// Get limits from first task set or use config defaults
-	var limits global.Limits
-	if len(params.taskSetList.TaskSets) > 0 {
-		limits = params.taskSetList.TaskSets[0].Limits
+	// Each task uses the limits of its own task set.
+	limits := r.newTaskSetLimits(params.req.Project, params.taskSetList)
+	setOf := make(map[string]string, len(params.eligibleTasks))
+	for _, ts := range params.taskSetList.TaskSets {
+		for _, task := range ts.Tasks {
+			setOf[task.UUID] = ts.Path
+		}
 	}
-	if limits.MaxWorker == 0 && limits.MaxQA == 0 {
-		// Fall back to config limits
-		limits = r.config.Runner().Limits
-	}
-	limits = limits.WithDefaults()
+	limitsOf := func(task *global.Task) global.Limits { return limits.forSet(setOf[task.UUID]) }
 
 	// Calculate LLM call budget to prevent runaway costs
-	budget := r.newRunBudget(params.eligibleTasks, limits, 0.10)
-	r.logger.Infof("Starting run for project %s: %d eligible tasks, LLM budget: %d calls (limits: worker=%d, qa=%d)",
-		params.req.Project, len(params.eligibleTasks), budget.maxCalls, limits.MaxWorker, limits.MaxQA)
-	r.logToProject(params.req.Project, fmt.Sprintf("Run started: %d eligible tasks, LLM call budget: %d (limits: worker=%d, qa=%d)",
-		len(params.eligibleTasks), budget.maxCalls, limits.MaxWorker, limits.MaxQA))
+	budget := r.newRunBudget(params.eligibleTasks, limitsOf, 0.10)
+	described := limits.describe(params.eligibleTasks, setOf)
+	r.logger.Infof("Starting run for project %s: %d eligible tasks, LLM budget: %d calls (%s)",
+		params.req.Project, len(params.eligibleTasks), budget.maxCalls, described)
+	r.logToProject(params.req.Project, fmt.Sprintf("Run started: %d eligible tasks, LLM call budget: %d (%s)",
+		len(params.eligibleTasks), budget.maxCalls, described))
 
 	// Pre-flight LLM check: test all LLMs that will be used
 	llmsToTest := r.collectUniqueLLMs(params.eligibleTasks)
@@ -1121,7 +1122,7 @@ func (r *Runner) getTasksNeedingRetry(project, path string) []*global.Task {
 // runSequential executes tasks one at a time.
 // In sequential mode, tasks are assumed to be dependent on previous tasks completing.
 // If a task is not done (failed, waiting, etc.), the pass ends and we move to the next round.
-func (r *Runner) runSequential(ctx context.Context, project, path string, tasks []*global.Task, result *global.RunResult, budget *runBudget, limits global.Limits) {
+func (r *Runner) runSequential(ctx context.Context, project, path string, tasks []*global.Task, result *global.RunResult, budget *runBudget, limits *taskSetLimits) {
 	maxRounds := r.config.Runner().MaxRounds
 	runnerConfig := r.config.Runner()
 	roundDelay := time.Duration(runnerConfig.RoundDelaySeconds) * time.Second
@@ -1198,7 +1199,7 @@ func (r *Runner) runSequential(ctx context.Context, project, path string, tasks 
 			}
 
 			// Execute the task
-			r.executeTaskWithRecovery(ctx, project, taskSetPath, taskInfo, result, budget, limits, recovery)
+			r.executeTaskWithRecovery(ctx, project, taskSetPath, taskInfo, result, budget, limits.forSet(taskSetPath), recovery)
 
 			// Refresh task status after execution
 			updatedTask, _, err := r.tasks.GetTask(project, task.UUID)
@@ -1237,7 +1238,7 @@ func (r *Runner) runSequential(ctx context.Context, project, path string, tasks 
 // runParallel executes tasks concurrently with a worker pool.
 // In parallel mode, tasks are independent and can run concurrently.
 // If a task fails, other tasks continue. Recovery mode is checked between rounds.
-func (r *Runner) runParallel(ctx context.Context, project, path string, tasks []*global.Task, result *global.RunResult, maxConcurrent int, budget *runBudget, limits global.Limits) {
+func (r *Runner) runParallel(ctx context.Context, project, path string, tasks []*global.Task, result *global.RunResult, maxConcurrent int, budget *runBudget, limits *taskSetLimits) {
 	var mu sync.Mutex
 	sem := make(chan struct{}, maxConcurrent)
 	maxRounds := r.config.Runner().MaxRounds
@@ -1326,7 +1327,7 @@ func (r *Runner) runParallel(ctx context.Context, project, path string, tasks []
 				}
 
 				localResult := &global.RunResult{}
-				r.executeTask(ctx, project, taskSetPath, taskInfo, localResult, budget, limits)
+				r.executeTask(ctx, project, taskSetPath, taskInfo, localResult, budget, limits.forSet(taskSetPath))
 
 				// Merge results
 				mu.Lock()
@@ -3792,7 +3793,7 @@ func (r *Runner) runDispatchExecution(ctx context.Context, req *DispatchRequest,
 	if taskInfo.Work.Status == global.ExecutionStatusWaiting || taskInfo.Work.Status == global.ExecutionStatusRetry {
 		// Use default limits for dispatch tasks
 		limits := r.config.Runner().Limits.WithDefaults()
-		budget := r.newRunBudget([]*global.Task{taskInfo}, limits, 0.10)
+		budget := r.newRunBudget([]*global.Task{taskInfo}, func(*global.Task) global.Limits { return limits }, 0.10)
 		localResult := &global.RunResult{}
 
 		r.executeTask(ctx, req.Project, taskSetPath, taskInfo, localResult, budget, limits)

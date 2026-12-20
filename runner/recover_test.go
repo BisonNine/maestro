@@ -411,3 +411,71 @@ func TestDelivered_InProcess(t *testing.T) {
 	tr.Delivered(recProject, rec.ID, "second")
 	wantNoRunFiles(t, tr)
 }
+
+// sinkRecorder collects the payloads handed to a CompletionSink.
+type sinkRecorder struct {
+	mu       sync.Mutex
+	payloads []CallbackPayload
+}
+
+func (s *sinkRecorder) sink(payload []byte) {
+	var cp CallbackPayload
+	if err := json.Unmarshal(payload, &cp); err != nil {
+		panic(err)
+	}
+	s.mu.Lock()
+	s.payloads = append(s.payloads, cp)
+	s.mu.Unlock()
+}
+
+func (s *sinkRecorder) got() []CallbackPayload {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]CallbackPayload(nil), s.payloads...)
+}
+
+// attach returns RecoverOptions.Attach giving every run rec's sink, and
+// recording the runs it was asked about.
+func (s *sinkRecorder) attach(asked *[]RunInfo) func(RunInfo) Attachment {
+	var mu sync.Mutex
+	return func(info RunInfo) Attachment {
+		mu.Lock()
+		*asked = append(*asked, info)
+		mu.Unlock()
+		return Attachment{Notify: s.sink}
+	}
+}
+
+func wantLogLines(t *testing.T, tr *testRunner, lines ...string) {
+	t.Helper()
+	log := projectLog(t, tr, recProject)
+	for _, line := range lines {
+		if !strings.Contains(log, line) {
+			t.Errorf("project log lacks %q:\n%s", line, log)
+		}
+	}
+}
+
+// wantWorkerHistory fails unless the task's result file keeps the worker's
+// first prompt and response.
+func wantWorkerHistory(t *testing.T, tr *testRunner, uuid string) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(tr.tasks.GetResultsDir(recProject), uuid+".json"))
+	if err != nil {
+		t.Fatalf("read result: %v", err)
+	}
+	var res global.TaskResult
+	if err := json.Unmarshal(data, &res); err != nil {
+		t.Fatalf("parse result: %v", err)
+	}
+	var prompt, response bool
+	for _, m := range res.History {
+		if m.Role == "worker" && m.Invocation == 1 {
+			prompt = prompt || m.Type == "prompt"
+			response = response || m.Type == "response"
+		}
+	}
+	if !prompt || !response {
+		t.Errorf("history lost the first worker call (prompt %t, response %t)", prompt, response)
+	}
+}
