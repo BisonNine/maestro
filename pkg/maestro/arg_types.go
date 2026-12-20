@@ -37,13 +37,14 @@ func withArgTypeChecks(defs []toolspec.ToolDefinition) []toolspec.ToolDefinition
 
 // checkArgTypes returns the error for the first argument, in declared order,
 // whose value cannot be read as its declared type, or "" when all can. An
-// absent or null argument is not checked. A value passes in each form the
-// argument readers accept: a number may be given as text that parses as one,
-// and a boolean as the text true or false in any case.
+// absent or null argument is not checked, nor is an empty text given for a
+// number or a boolean: it means the argument was left out. A value passes in
+// each form the argument readers accept: a number may be given as text that
+// parses as one, and a boolean as the text true or false in any case.
 func checkArgTypes(params []toolspec.Parameter, args map[string]any) string {
 	for _, prm := range params {
 		v, ok := args[prm.Name]
-		if !ok || v == nil {
+		if !ok || v == nil || (v == "" && prm.Type != "string") {
 			continue
 		}
 		switch prm.Type {

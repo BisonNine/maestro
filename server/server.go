@@ -7,6 +7,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"go.bison9.com/agent/toolspec"
 	"go.bison9.com/maestro/pkg/maestro"
 	"strings"
@@ -111,6 +112,28 @@ func New(cfg *config.Config, logger *logging.Logger) (*Server, error) {
 	return srv, nil
 }
 
+// mcpTool converts a tool definition to an MCP tool that publishes the
+// definition's own schema, as an embedding host does, and its hints.
+func mcpTool(t toolspec.ToolDefinition) (mcp.Tool, error) {
+	schema, err := json.Marshal(t.Schema())
+	if err != nil {
+		return mcp.Tool{}, fmt.Errorf("tool %s: schema: %w", t.Name, err)
+	}
+	opts := []mcp.ToolOption{mcp.WithDescription(t.Description)}
+	if t.Hints != nil {
+		opts = append(opts, mcp.WithToolAnnotation(mcp.ToolAnnotation{
+			ReadOnlyHint:    t.Hints.ReadOnly,
+			DestructiveHint: t.Hints.Destructive,
+			OpenWorldHint:   t.Hints.OpenWorld,
+		}))
+	}
+	tool := mcp.NewTool(t.Name, opts...)
+	// The definition's schema replaces the empty one NewTool starts with.
+	tool.InputSchema = mcp.ToolInputSchema{}
+	tool.RawInputSchema = schema
+	return tool, nil
+}
+
 func (s *Server) registerTools() error {
 	provider := &maestro.Provider{}
 	deps := toolspec.Deps{
@@ -123,43 +146,9 @@ func (s *Server) registerTools() error {
 	tools := provider.RegisterTools(deps)
 
 	for _, t := range tools {
-		// Convert toolspec tool to MCP tool
-		// We can use the readOnly/destructive helpers if we want, or just create directly.
-
-		var mcpOpts []mcp.ToolOption
-		mcpOpts = append(mcpOpts, mcp.WithDescription(t.Description))
-
-		// Use hints if available
-		if t.Hints != nil {
-			var mcpHints mcp.ToolAnnotation
-			if t.Hints.ReadOnly != nil {
-				mcpHints.ReadOnlyHint = t.Hints.ReadOnly
-			}
-			if t.Hints.Destructive != nil {
-				mcpHints.DestructiveHint = t.Hints.Destructive
-			}
-			if t.Hints.OpenWorld != nil {
-				mcpHints.OpenWorldHint = t.Hints.OpenWorld
-			}
-			mcpOpts = append(mcpOpts, mcp.WithToolAnnotation(mcpHints))
-		}
-
-		// Build parameters map since mcp.NewTool takes string opts but actually just builds an InputSchema.
-		// A cleaner way is to use mcp.NewTool and override the InputSchema.
-		tool := mcp.NewTool(t.Name, mcpOpts...)
-
-		// Map parameters to MCP JSON Schema Properties
-		tool.InputSchema.Type = "object"
-		tool.InputSchema.Properties = make(map[string]interface{})
-		for _, p := range t.Parameters {
-			prop := map[string]interface{}{
-				"type":        p.Type,
-				"description": p.Description,
-			}
-			tool.InputSchema.Properties[p.Name] = prop
-			if p.Required {
-				tool.InputSchema.Required = append(tool.InputSchema.Required, p.Name)
-			}
+		tool, err := mcpTool(t)
+		if err != nil {
+			return err
 		}
 
 		// Capture the handler

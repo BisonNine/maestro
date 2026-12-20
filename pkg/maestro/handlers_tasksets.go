@@ -140,7 +140,6 @@ func (p *Provider) handleTaskSetUpdate(call *toolspec.ToolCall) (*toolspec.Resul
 	path := parseString(call.Args, "path", "")
 	titleStr := parseString(call.Args, "title", "")
 	descriptionStr := parseString(call.Args, "description", "")
-	parallelStr := parseString(call.Args, "parallel", "")
 	// NaN marks a limit that was not given, so a negative one is validated.
 	maxWorkerArg := parseFloat64(call.Args, "max_worker", math.NaN())
 	maxQAArg := parseFloat64(call.Args, "max_qa", math.NaN())
@@ -159,17 +158,13 @@ func (p *Provider) handleTaskSetUpdate(call *toolspec.ToolCall) (*toolspec.Resul
 	}
 
 	var title, description *string
-	var parallel *bool
+	parallel := optionalBool(call.Args, "parallel")
 	var limits *global.Limits
 	if titleStr != "" {
 		title = &titleStr
 	}
 	if descriptionStr != "" {
 		description = &descriptionStr
-	}
-	if parallelStr != "" {
-		parallelVal := parallelStr == "true"
-		parallel = &parallelVal
 	}
 
 	// Handle limits updates
@@ -213,12 +208,7 @@ func (p *Provider) handleTaskSetUpdate(call *toolspec.ToolCall) (*toolspec.Resul
 	}
 
 	// Handle skip_validation update
-	var skipValidation *bool
-	skipValidationStr := parseString(call.Args, "skip_validation", "")
-	if skipValidationStr != "" {
-		skipValidationVal := skipValidationStr == "true"
-		skipValidation = &skipValidationVal
-	}
+	skipValidation := optionalBool(call.Args, "skip_validation")
 
 	// Handle callback_url update
 	var callbackURL *string

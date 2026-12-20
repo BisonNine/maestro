@@ -200,22 +200,38 @@ starts with 0.5.16; earlier versions are not recorded here.
   type its schema declares, and runs nothing: `<name> must be a string`,
   `<name> must be a number`, or `<name> must be true or false`. Before, such
   a value was quietly replaced by the argument's default (for example
-  `task_report` with `format` 5 produced markdown, and `parallel` given as a
-  boolean to `taskset_update`, which declares it as text, changed nothing).
-  A number given as text that parses as one, and a boolean given as the text
-  `true` or `false`, are still accepted. Migration: send each argument as
-  the type its schema declares; `parallel` and `skip_validation` on
-  `taskset_update`, `parallel` on `task_run`, and `complete` on
-  `list_get_summary` and `list_item_search` take the text `"true"` or
-  `"false"`.
-- Report templates, and the files a template manifest names, are looked up
-  in the playbook (for a `playbook-name/path/file.md` path), then the
-  project's files, then the reference, and the first file found is used.
-  Before, the reference was never searched, so the shipped
-  `templates/default-worker-report.md` and `templates/default-qa-report.md`
-  rendered nothing until copied. A playbook or project file of the same
-  path still replaces the shipped one, and a template that is found but
-  does not parse is not replaced by a later one.
+  `task_report` with `format` 5 produced markdown). A number given as text
+  that parses as one, and a boolean given as the text `true` or `false` in
+  any case, are still accepted, and empty text for a number or a boolean
+  still means the argument was left out. Migration: send each argument as
+  the type its schema declares.
+- `parallel` and `skip_validation` on `taskset_update`, `parallel` on
+  `task_run`, and `complete` on `list_get_summary` and `list_item_search`
+  are now declared as booleans. They take `true` or `false`, as a boolean
+  or as text in any case; left out, `null`, or empty, they keep the current
+  setting (or apply no filter). Before, they were declared as text: a real
+  boolean, the natural value to send, was quietly ignored, and the text
+  `TRUE` meant false.
+- `list_item_update` ignored `complete` and `clear_tags` given as the text
+  `true` or `false`; it now reads them like every other boolean.
+- The stand-alone server now publishes each tool's own schema, as an
+  embedding host does. Before, it built the schemas itself and left out
+  each argument's `enum` and array `items`, so clients did not see, for
+  example, the values `qa_verdict` and `format` take on `task_report`, and
+  some clients refused array arguments without `items`.
+- Report templates, the files a template manifest names, and response
+  schemas (`worker_response_template`, `qa_response_template`) are looked up
+  in one order: the playbook (for a `playbook-name/path/file.md` path), then
+  the project's files, then the reference; the first file found is used.
+  The order is the same for `task_run`'s check of a task set's templates
+  before a run, the schemas a run validates against, the report a run
+  writes, `report_create`, and `task_report`. Before, the reference was
+  never searched, so `task_run` refused a task set naming the shipped
+  `templates/default-*` files unless `skip_validation` was set, and they
+  rendered nothing in reports until copied; and the report a run writes and
+  `report_create` never used a project's own templates. A playbook or
+  project file of the same path still replaces the shipped one, and a
+  template that is found but does not parse is not replaced by a later one.
 - The document verification table of the reference template
   `templates/default-qa-report.md` was broken: each row started with `- `,
   so it did not render as a table.

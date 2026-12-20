@@ -11,7 +11,7 @@ Stdio MCP transport is used to simplify local use and concurrency.
 1. Build: `go build -o maestro`
 2. Run: `./maestro` (creates default config on first run)
 3. Configure your MCP client to use Maestro as a stdio server
-4. Instruct the LLM: `Please use the Maestro reference tool to read readme.md and follow the instructions.`
+4. Instruct the LLM: `Please call the Maestro start_here tool and follow the instructions.`
 
 ## Features
 
@@ -269,11 +269,9 @@ The runner handles rate limiting, retries, and result aggregation automatically.
 go test ./...           # Run tests
 go fmt ./...            # Format code
 go vet ./...            # Check for issues
-./build-signed.sh       # Build with code signing (macOS)
+make build              # Build ./maestro
 ./test.sh               # Run comprehensive MCP tool tests
 ```
-
-**Note**: Use `./build-signed.sh` instead of `go build` on macOS to maintain consistent permissions across rebuilds.
 
 ## Architecture
 

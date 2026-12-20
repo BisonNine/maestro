@@ -1616,6 +1616,21 @@ run_test "6.5.2 Update task set parallel" \
     "{\"project\":\"$TEST_PROJECT\",\"path\":\"analysis\",\"parallel\":\"true\"}" \
     '"parallel":true'
 
+run_test "6.5.2a Update task set parallel with a boolean" \
+    "taskset_update" \
+    "{\"project\":\"$TEST_PROJECT\",\"path\":\"analysis\",\"parallel\":false}" \
+    '"parallel":false'
+
+run_test "6.5.2b Update task set parallel back with a boolean" \
+    "taskset_update" \
+    "{\"project\":\"$TEST_PROJECT\",\"path\":\"analysis\",\"parallel\":true}" \
+    '"parallel":true'
+
+run_test_expect_fail "6.5.2c Error - task set parallel that is not true or false" \
+    "taskset_update" \
+    "{\"project\":\"$TEST_PROJECT\",\"path\":\"analysis\",\"parallel\":\"yes\"}" \
+    "parallel must be true or false"
+
 print_subsection "6.6 Delete Task"
 run_test "6.6.1 Delete task" \
     "task_delete" \
@@ -2248,9 +2263,34 @@ run_test "11.4.6.8 Get summary with complete=true filter" \
     '{"list":"requirements","project":"list-test-proj","complete":"true"}' \
     '"returned_count":1'
 
+run_test "11.4.6.8a Search with a boolean complete filter" \
+    "list_item_search" \
+    '{"list":"requirements","project":"list-test-proj","complete":true}' \
+    '"total_count":1'
+
+run_test "11.4.6.8b Get summary with a boolean complete filter" \
+    "list_get_summary" \
+    '{"list":"requirements","project":"list-test-proj","complete":false}' \
+    '"returned_count":3'
+
 run_test "11.4.6.9 Update item back to complete=false" \
     "list_item_update" \
     '{"list":"requirements","project":"list-test-proj","id":"item-001","complete":false}' \
+    '"updated":true'
+
+run_test "11.4.6.10 Update item complete with the text true" \
+    "list_item_update" \
+    '{"list":"requirements","project":"list-test-proj","id":"item-001","complete":"true"}' \
+    '"updated":true'
+
+run_test "11.4.6.11 Verify the text true set complete" \
+    "list_item_search" \
+    '{"list":"requirements","project":"list-test-proj","complete":true}' \
+    '"total_count":1'
+
+run_test "11.4.6.12 Update item complete with the text false" \
+    "list_item_update" \
+    '{"list":"requirements","project":"list-test-proj","id":"item-001","complete":"false"}' \
     '"updated":true'
 
 print_subsection "11.4.7 Playbook Complete Restrictions"

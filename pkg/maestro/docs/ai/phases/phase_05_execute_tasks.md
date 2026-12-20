@@ -124,7 +124,7 @@ Use this phase when:
 
    **Use the automated runner (recommended)**
    - Call `task_run(project="<project>", path="analysis")` to execute eligible tasks
-   - Optionally override the taskset's parallel setting: `task_run(..., parallel="true")` or `parallel="false"`
+   - Optionally override the taskset's parallel setting: `task_run(..., parallel=true)` or `parallel=false`
    - **Pre-flight check**: Before running any tasks, Maestro tests all required LLMs. If any LLM is unavailable, execution fails fast to avoid wasted time.
    - The runner handles:
      - Rate limiting and retries

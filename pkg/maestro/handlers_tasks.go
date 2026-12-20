@@ -23,7 +23,6 @@ func (p *Provider) handleTaskRun(call *toolspec.ToolCall) (*toolspec.Result, err
 	project := parseString(call.Args, "project", "")
 	path := parseString(call.Args, "path", "")
 	taskType := parseString(call.Args, "type", "")
-	parallelStr := parseString(call.Args, "parallel", "")
 
 	p.logToolCall(global.ToolTaskRun, map[string]string{"project": project, "path": path})
 
@@ -35,18 +34,14 @@ func (p *Provider) handleTaskRun(call *toolspec.ToolCall) (*toolspec.Result, err
 		return &toolspec.Result{ForLLM: billingErr, IsError: true}, nil
 	}
 
-	// Build run request - parallel is optional override
+	// Build run request - parallel is an optional override (nil: the task
+	// set's setting)
 	runReq := &global.RunRequest{
-		Project: project,
-		Path:    path,
-		Type:    taskType,
-		Billing: billing,
-	}
-
-	// Only set Parallel if explicitly provided
-	if parallelStr != "" {
-		parallelVal := parallelStr == "true"
-		runReq.Parallel = &parallelVal
+		Project:  project,
+		Path:     path,
+		Type:     taskType,
+		Billing:  billing,
+		Parallel: optionalBool(call.Args, "parallel"),
 	}
 
 	target, sink, confirm := p.completionFor(call)

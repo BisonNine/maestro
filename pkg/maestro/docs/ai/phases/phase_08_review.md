@@ -84,7 +84,7 @@ Query incomplete items to find what still needs review:
 list_item_search(
   project="<project>",
   list="<list>",
-  complete="false"
+  complete=false
 )
 ```
 
@@ -154,7 +154,7 @@ file_append(
        complete=true
      )
      ```
-   - Check remaining items: `list_get_summary(project="<project>", list="<list>", complete="false")`
+   - Check remaining items: `list_get_summary(project="<project>", list="<list>", complete=false)`
 
 5. **Capture lessons learned**
    - Throughout the review, note any process improvements
@@ -267,7 +267,7 @@ list_item_update(
 )
 
 ## 6. Check progress
-list_get_summary(project="audit-2025", list="controls", complete="false")
+list_get_summary(project="audit-2025", list="controls", complete=false)
 # Shows remaining items to review
 
 ## 7. Regenerate reports after all updates

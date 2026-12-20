@@ -365,8 +365,9 @@ Examples: `analysis`, `analysis/security`, `qa/verification`
 Every tool refuses an argument whose value is not of the type its schema
 declares, and runs nothing: `<name> must be a string`, `<name> must be a
 number`, or `<name> must be true or false`. A number may also be given as
-text that parses as one (`"3"`), and a boolean as the text `true` or `false`.
-An argument left out, or given as `null`, takes its default. Arrays and
+text that parses as one (`"3"`), and a boolean as the text `true` or `false`
+in any case. An argument left out, given as `null`, or, for a number or a
+boolean, given as empty text, takes its default. Arrays and
 objects are checked by the tool, whose error names the element that is wrong
 (for example `tags[1] must be a string`).
 
@@ -1062,7 +1063,7 @@ The runner assembles the full prompt as:
 
 - When `parallel=true` on a task set, up to `runner.max_concurrent` tasks run simultaneously
 - When `parallel=false` (default), tasks run sequentially with dependency assumptions
-- The `parallel` setting can be overridden at runtime: `task_run(..., parallel="true")`
+- The `parallel` setting can be overridden at runtime: `task_run(..., parallel=true)`
 - Rate limiting prevents API overload
 - One `task_run` per project at a time, across every Maestro process that shares
   the base directory: while a run is in progress, another `task_run` on the same
@@ -1436,19 +1437,24 @@ Schemas use JSON Schema draft-07:
 }
 ```
 
-### Report Template Lookup
+### Template and Schema Lookup
 
-A `worker_report_template` or `qa_report_template` path, and each file a
-template manifest names, is looked up in this order, and the first file found
-is used:
+A `worker_report_template` or `qa_report_template` path, each file a template
+manifest names, and a `worker_response_template` or `qa_response_template`
+path (unless it is an inline JSON schema) are looked up in this order, and the
+first file found is used:
 
 1. the playbook, for a path of the form `playbook-name/path/file.md`;
 2. the project's files;
-3. the reference, which ships `templates/default-worker-report.md` and
-   `templates/default-qa-report.md`.
+3. the reference, which ships `templates/default-worker-report.md`,
+   `templates/default-qa-report.md`, `templates/default-worker-response.json`,
+   and `templates/default-qa-response.json`.
 
-So the shipped defaults can be named directly, with no copy, and a file of
-the same path in a playbook or the project always replaces the shipped one.
+The order is the same for `task_run`'s check of a task set's templates before
+a run, the schemas a run validates responses against, the report a run
+writes, `report_create`, and `task_report`. So the shipped defaults can be
+named directly, with no copy, and a file of the same path in a playbook or
+the project always replaces the shipped one.
 A template that is found but does not parse is not replaced by a later one:
 the report shows the raw result instead.
 

@@ -27,6 +27,7 @@ var readerTypes = map[string][]string{
 	"parseString":  {"string"},
 	"parseFloat64": {"number", "integer"},
 	"parseBool":    {"boolean"},
+	"optionalBool": {"boolean"},
 }
 
 // assertTypes maps a Go type asserted on a raw argument to the declared types

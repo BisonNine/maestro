@@ -43,7 +43,6 @@ type Runner struct {
 	llm         llm.Dispatcher
 	tasks       *tasks.Service
 	projects    *projects.Service
-	reporter    *reporting.Reporter
 	validator   *templates.Validator
 	rateLimiter *RateLimiter
 	// hostDispatched is true when the LLM dispatcher is injected by an embedding
@@ -321,29 +320,6 @@ func IsSchemaValidationError(err error) (*SchemaValidationError, bool) {
 func New(cfg *config.Config, logger *logging.Logger, lib *library.Service, playbooksSvc *playbooks.Service, refSvc *reference.Service, llmSvc llm.Dispatcher, tasksSvc *tasks.Service, projectsSvc *projects.Service) *Runner {
 	runnerConfig := cfg.Runner()
 
-	// Create content loaders for report template loading
-	// Playbook loader: parses "playbook-name/path/to/file" format
-	playbookLoader := reporting.ContentLoaderFunc(func(path string) (string, error) {
-		parts := strings.SplitN(path, "/", 2)
-		if len(parts) < 2 {
-			return "", fmt.Errorf("invalid playbook path: %s (expected playbook-name/path)", path)
-		}
-		item, err := playbooksSvc.GetFile(parts[0], parts[1], 0, 0)
-		if err != nil {
-			return "", err
-		}
-		return item.Content, nil
-	})
-
-	// Reference loader
-	referenceLoader := reporting.ContentLoaderFunc(func(path string) (string, error) {
-		item, err := refSvc.Get(path, 0, 0)
-		if err != nil {
-			return "", err
-		}
-		return item.Content, nil
-	})
-
 	return &Runner{
 		config:      cfg,
 		logger:      logger,
@@ -353,7 +329,6 @@ func New(cfg *config.Config, logger *logging.Logger, lib *library.Service, playb
 		llm:         llmSvc,
 		tasks:       tasksSvc,
 		projects:    projectsSvc,
-		reporter:    reporting.New(logger, reporting.WithPlaybookLoader(playbookLoader), reporting.WithReferenceLoader(referenceLoader), reporting.WithFileModes(cfg.DirMode(), cfg.FileMode())),
 		validator:   templates.New(logger),
 		rateLimiter: NewRateLimiter(runnerConfig.RateLimit.MaxRequests, runnerConfig.RateLimit.PeriodSeconds),
 	}
@@ -1819,11 +1794,49 @@ func (r *Runner) loadInstructionsFile(project string, task *global.Task) (string
 	return content, nil
 }
 
-// loadSchemaContent loads schema content from a path.
-// The path format determines the source:
-// - "playbook-name/path/file.json" -> load from playbook
-// - If it starts with '{' -> treat as inline JSON schema
-// - Otherwise -> load from project files
+// templateLoaders returns the sources a project's report templates,
+// template manifests, and response schemas are looked up in. The order is
+// reporting.Loaders': playbook, project, then reference.
+func (r *Runner) templateLoaders(project string) reporting.Loaders {
+	var l reporting.Loaders
+	if r.playbooks != nil {
+		l.Playbook = reporting.ContentLoaderFunc(func(path string) (string, error) {
+			parts := strings.SplitN(path, "/", 2)
+			if len(parts) < 2 {
+				return "", fmt.Errorf("invalid playbook path: %s (expected playbook-name/path)", path)
+			}
+			item, err := r.playbooks.GetFile(parts[0], parts[1], 0, 0)
+			if err != nil {
+				return "", err
+			}
+			return item.Content, nil
+		})
+	}
+	if r.tasks != nil {
+		l.Project = reporting.ContentLoaderFunc(func(path string) (string, error) {
+			return r.tasks.GetProjectFile(project, path)
+		})
+	}
+	if r.reference != nil {
+		l.Reference = reporting.ContentLoaderFunc(func(path string) (string, error) {
+			item, err := r.reference.Get(path, 0, 0)
+			if err != nil {
+				return "", err
+			}
+			return item.Content, nil
+		})
+	}
+	return l
+}
+
+// reporterFor returns a reporter that finds the project's templates.
+func (r *Runner) reporterFor(project string) *reporting.Reporter {
+	return reporting.New(r.logger, reporting.WithLoaders(r.templateLoaders(project)), reporting.WithFileModes(r.config.DirMode(), r.config.FileMode()))
+}
+
+// loadSchemaContent loads schema content from a path: an inline JSON schema
+// (text starting with '{') as is, otherwise the file found by
+// templateLoaders. It returns "" when there is none.
 func (r *Runner) loadSchemaContent(project, schemaPath string) string {
 	if schemaPath == "" {
 		return ""
@@ -1834,48 +1847,21 @@ func (r *Runner) loadSchemaContent(project, schemaPath string) string {
 		return schemaPath
 	}
 
-	// Check if it's a playbook path (contains '/')
-	if strings.Contains(schemaPath, "/") {
-		parts := strings.SplitN(schemaPath, "/", 2)
-		if len(parts) == 2 && r.playbooks != nil {
-			playbookName := parts[0]
-			path := parts[1]
-			if item, err := r.playbooks.GetFile(playbookName, path, 0, 0); err == nil {
-				return item.Content
-			}
-			r.logger.Warnf("Failed to load schema from playbook %s/%s", playbookName, path)
-		}
+	content, err := r.templateLoaders(project).Find(schemaPath)
+	if err != nil {
+		r.logger.Warnf("Failed to load schema from path: %s", schemaPath)
+		return ""
 	}
-
-	// Try loading from project files
-	if content, err := r.tasks.GetProjectFile(project, schemaPath); err == nil {
-		return content
-	}
-
-	r.logger.Warnf("Failed to load schema from path: %s", schemaPath)
-	return ""
+	return content
 }
 
-// templateFileExists checks if a template file exists (may be empty).
-// Returns true if the file exists, false if not found.
+// templateFileExists checks if a template file exists (may be empty), as
+// templateLoaders finds it.
 func (r *Runner) templateFileExists(project, templatePath string) bool {
 	if templatePath == "" {
 		return false
 	}
-
-	// Check if it's a playbook path (contains '/')
-	if strings.Contains(templatePath, "/") {
-		parts := strings.SplitN(templatePath, "/", 2)
-		if len(parts) == 2 && r.playbooks != nil {
-			playbookName := parts[0]
-			path := parts[1]
-			_, err := r.playbooks.GetFile(playbookName, path, 0, 0)
-			return err == nil
-		}
-	}
-
-	// Try loading from project files
-	_, err := r.tasks.GetProjectFile(project, templatePath)
+	_, err := r.templateLoaders(project).Find(templatePath)
 	return err == nil
 }
 
@@ -3396,14 +3382,15 @@ func (r *Runner) generateAndSaveReport(project, pathFilter string) ([]string, er
 		PathPrefix: pathFilter,
 	}
 	resultsDir := r.tasks.GetResultsDir(project)
-	report := r.reporter.BuildReport(project, taskSetList.TaskSets, filter, resultsDir)
+	reporter := r.reporterFor(project)
+	report := reporter.BuildReport(project, taskSetList.TaskSets, filter, resultsDir)
 
 	// Collect all unique report suffixes and their template configs
 	// Map: suffix -> template file path (from first taskset that defines it)
 	reportConfigs := make(map[string]string)
 
 	for _, ts := range report.TaskSets {
-		configs := r.reporter.LoadTemplateConfigs(ts.WorkerReportTemplate)
+		configs := reporter.LoadTemplateConfigs(ts.WorkerReportTemplate)
 		for _, cfg := range configs {
 			if _, exists := reportConfigs[cfg.Suffix]; !exists {
 				reportConfigs[cfg.Suffix] = cfg.File
@@ -3426,7 +3413,7 @@ func (r *Runner) generateAndSaveReport(project, pathFilter string) ([]string, er
 		for _, ts := range report.TaskSets {
 			// Find the template file for this suffix from this taskset
 			tsTemplateFile := templateFile // default from first taskset
-			tsConfigs := r.reporter.LoadTemplateConfigs(ts.WorkerReportTemplate)
+			tsConfigs := reporter.LoadTemplateConfigs(ts.WorkerReportTemplate)
 			for _, cfg := range tsConfigs {
 				if cfg.Suffix == suffix {
 					tsTemplateFile = cfg.File
@@ -3441,7 +3428,7 @@ func (r *Runner) generateAndSaveReport(project, pathFilter string) ([]string, er
 			for _, task := range ts.Tasks {
 				if task.WorkResult != "" {
 					// Use template if configured, otherwise raw result
-					renderedResult := r.reporter.RenderWithTemplate(task, tsTemplateFile)
+					renderedResult := reporter.RenderWithTemplate(task, tsTemplateFile)
 					trimmedResult := strings.TrimSpace(renderedResult)
 					// Only add content and separator if template produced output
 					if trimmedResult != "" {

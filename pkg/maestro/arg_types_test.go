@@ -34,6 +34,23 @@ func TestArgTypes_AllTools(t *testing.T) {
 	hosted := &Provider{}
 	providers["hosted"] = hosted.RegisterTools(toolspec.Deps{Cfg: newPreparedConfig(t), Host: HostDeps{Dispatcher: stubDispatcher{}, Knowledge: nullSource{}}})
 
+	// The arguments that used to be declared as the text "true" or "false"
+	// are booleans now, and are checked like every other.
+	formerlyText := map[string]string{
+		global.ToolTaskSetUpdate + "/parallel":        "boolean",
+		global.ToolTaskSetUpdate + "/skip_validation": "boolean",
+		global.ToolTaskRun + "/parallel":              "boolean",
+		global.ToolListGetSummary + "/complete":       "boolean",
+		global.ToolListItemSearch + "/complete":       "boolean",
+	}
+	for _, def := range providers["standalone"] {
+		for _, prm := range def.Parameters {
+			if want, ok := formerlyText[def.Name+"/"+prm.Name]; ok && prm.Type != want {
+				t.Errorf("%s %s is declared %s, want %s", def.Name, prm.Name, prm.Type, want)
+			}
+		}
+	}
+
 	for mode, defs := range providers {
 		checked := 0
 		for _, def := range defs {
@@ -85,6 +102,7 @@ func TestCheckArgTypes(t *testing.T) {
 		{"json number", map[string]any{"n": json.Number("3")}, ""},
 		{"boolean text", map[string]any{"b": "TRUE"}, ""},
 		{"boolean false text", map[string]any{"b": "false"}, ""},
+		{"empty text means left out", map[string]any{"s": "", "n": "", "b": ""}, ""},
 		{"undeclared", map[string]any{"x": 5.0}, ""},
 		{"arrays and objects are left to the tool", map[string]any{"a": "x", "o": "y"}, ""},
 		{"string given a boolean", map[string]any{"s": true}, "s must be a string"},

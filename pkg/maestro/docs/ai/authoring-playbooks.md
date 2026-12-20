@@ -319,7 +319,7 @@ taskset_create(
 **Parallel vs Sequential**:
 - Use `parallel=true` when tasks are independent and can run concurrently
 - Use `parallel=false` (default) when tasks must run sequentially (e.g., building indexes, L2 orchestration tasks)
-- Override at runtime with `task_run(..., parallel="true")` or `parallel="false"`
+- Override at runtime with `task_run(..., parallel=true)` or `parallel=false`
 
 ---
 

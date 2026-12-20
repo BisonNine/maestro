@@ -36,15 +36,69 @@ func (f ContentLoaderFunc) GetContent(path string) (string, error) {
 	return f(path)
 }
 
+// Loaders are the sources template and schema files are looked up in.
+// Playbook accepts paths of the form "playbook-name/path/to/file"; Project
+// reads a project's files; Reference reads the reference, which holds the
+// shipped defaults. A nil loader is skipped.
+type Loaders struct {
+	Playbook  ContentLoader
+	Project   ContentLoader
+	Reference ContentLoader
+}
+
+// ErrNotFound marks a file that no source has.
+var ErrNotFound = errors.New("not found")
+
+// namedLoader is one source of a lookup.
+type namedLoader struct {
+	name   string
+	loader ContentLoader
+}
+
+// sources returns the sources path is looked up in, in order: the playbook
+// (for a playbook-name/file path), the project, then the reference. The
+// first source that has the file wins, so an operator's own file always wins
+// over a shipped default of the same path. This is the one lookup order for
+// report templates, template manifests, and response schemas.
+func (l Loaders) sources(path string) []namedLoader {
+	var out []namedLoader
+	if l.Playbook != nil && strings.Contains(path, "/") {
+		out = append(out, namedLoader{"playbook", l.Playbook})
+	}
+	if l.Project != nil {
+		out = append(out, namedLoader{"project", l.Project})
+	}
+	if l.Reference != nil {
+		out = append(out, namedLoader{"reference", l.Reference})
+	}
+	return out
+}
+
+// Find returns the content of path from the first source that has it, or an
+// error wrapping ErrNotFound.
+func (l Loaders) Find(path string) (string, error) {
+	for _, src := range l.sources(path) {
+		if content, err := src.loader.GetContent(path); err == nil {
+			return content, nil
+		}
+	}
+	return "", fmt.Errorf("%w: %s", ErrNotFound, path)
+}
+
 // Reporter generates reports from task results
 type Reporter struct {
-	logger          *logging.Logger
-	projectLoader   ContentLoader
-	playbookLoader  ContentLoader // accepts paths in format "playbook-name/path/to/file"
-	referenceLoader ContentLoader
-	templateCache   map[string]*template.Template
-	dirMode         fs.FileMode
-	fileMode        fs.FileMode
+	logger        *logging.Logger
+	loaders       Loaders
+	templateCache map[string]*template.Template
+	dirMode       fs.FileMode
+	fileMode      fs.FileMode
+}
+
+// WithLoaders sets all three content loaders at once.
+func WithLoaders(l Loaders) Option {
+	return func(r *Reporter) {
+		r.loaders = l
+	}
 }
 
 // Option configures a Reporter
@@ -53,7 +107,7 @@ type Option func(*Reporter)
 // WithProjectLoader sets the project content loader
 func WithProjectLoader(loader ContentLoader) Option {
 	return func(r *Reporter) {
-		r.projectLoader = loader
+		r.loaders.Project = loader
 	}
 }
 
@@ -61,14 +115,14 @@ func WithProjectLoader(loader ContentLoader) Option {
 // The loader receives paths in format "playbook-name/path/to/file".
 func WithPlaybookLoader(loader ContentLoader) Option {
 	return func(r *Reporter) {
-		r.playbookLoader = loader
+		r.loaders.Playbook = loader
 	}
 }
 
 // WithReferenceLoader sets the reference content loader
 func WithReferenceLoader(loader ContentLoader) Option {
 	return func(r *Reporter) {
-		r.referenceLoader = loader
+		r.loaders.Reference = loader
 	}
 }
 
@@ -102,90 +156,33 @@ func New(logger *logging.Logger, opts ...Option) *Reporter {
 	return r
 }
 
-// errTemplateNotFound marks a template that a source does not have, so the
-// next source is tried.
-var errTemplateNotFound = errors.New("template not found")
-
-// templateSources returns the sources a report template or manifest is
-// looked up in, in order: the playbook (for a playbook-name/file path), the
-// project, then the reference, which holds the shipped defaults. The first
-// source that has the file wins, so an operator's own file always wins over
-// a shipped default of the same path.
-func (r *Reporter) templateSources(templatePath string) []string {
-	if r.playbookLoader != nil && strings.Contains(templatePath, "/") {
-		return []string{"playbook", "project", "reference"}
-	}
-	return []string{"project", "reference"}
-}
-
-// loaderFor returns the loader of a source, or nil if none is configured.
-func (r *Reporter) loaderFor(source string) ContentLoader {
-	switch source {
-	case "project":
-		return r.projectLoader
-	case "playbook":
-		return r.playbookLoader
-	case "reference":
-		return r.referenceLoader
-	}
-	return nil
-}
-
-// findContent returns the content of templatePath from the first source in
-// templateSources that has it.
+// findContent returns the content of templatePath from the first source
+// that has it.
 func (r *Reporter) findContent(templatePath string) (string, error) {
-	for _, source := range r.templateSources(templatePath) {
-		loader := r.loaderFor(source)
-		if loader == nil {
-			continue
-		}
-		if content, err := loader.GetContent(templatePath); err == nil {
-			return content, nil
-		}
-	}
-	return "", fmt.Errorf("%w: %s", errTemplateNotFound, templatePath)
+	return r.loaders.Find(templatePath)
 }
 
-// findTemplate loads and parses templatePath from the first source in
-// templateSources that has it. A template that is found but does not parse
-// is an error: a later source never stands in for it.
+// findTemplate loads and parses templatePath from the first source that has
+// it. A template that is found but does not parse is an error: a later
+// source never stands in for it.
 func (r *Reporter) findTemplate(templatePath string) (*template.Template, error) {
-	for _, source := range r.templateSources(templatePath) {
-		tmpl, err := r.loadTemplate(templatePath, source)
-		if err == nil {
+	for _, src := range r.loaders.sources(templatePath) {
+		cacheKey := src.name + ":" + templatePath
+		if tmpl, ok := r.templateCache[cacheKey]; ok {
 			return tmpl, nil
 		}
-		if !errors.Is(err, errTemplateNotFound) {
-			return nil, err
+		content, err := src.loader.GetContent(templatePath)
+		if err != nil {
+			continue
 		}
-	}
-	return nil, fmt.Errorf("%w: %s", errTemplateNotFound, templatePath)
-}
-
-// loadTemplate loads and parses a template from the specified source. A
-// source without a loader, or without the file, gives errTemplateNotFound.
-func (r *Reporter) loadTemplate(templatePath, source string) (*template.Template, error) {
-	cacheKey := source + ":" + templatePath
-	if tmpl, ok := r.templateCache[cacheKey]; ok {
+		tmpl, err := template.New(templatePath).Funcs(templateFuncs()).Parse(content)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse template %s from %s: %w", templatePath, src.name, err)
+		}
+		r.templateCache[cacheKey] = tmpl
 		return tmpl, nil
 	}
-
-	loader := r.loaderFor(source)
-	if loader == nil {
-		return nil, fmt.Errorf("%w: no %s loader", errTemplateNotFound, source)
-	}
-	content, err := loader.GetContent(templatePath)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %s in %s: %v", errTemplateNotFound, templatePath, source, err)
-	}
-
-	tmpl, err := template.New(templatePath).Funcs(templateFuncs()).Parse(content)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse template: %w", err)
-	}
-
-	r.templateCache[cacheKey] = tmpl
-	return tmpl, nil
+	return nil, fmt.Errorf("%w: %s", ErrNotFound, templatePath)
 }
 
 // templateFuncs returns custom template functions

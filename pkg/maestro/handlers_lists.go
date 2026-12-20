@@ -60,7 +60,7 @@ func (p *Provider) handleListGetSummary(call *toolspec.ToolCall) (*toolspec.Resu
 	project := parseString(call.Args, "project", "")
 	playbook := parseString(call.Args, "playbook", "")
 	listName := parseString(call.Args, "list", "")
-	completeFilter := parseString(call.Args, "complete", "")
+	completeFilter := completeFilterArg(call.Args)
 	offset := int(parseFloat64(call.Args, "offset", 0))
 	limit := int(parseFloat64(call.Args, "limit", 0))
 
@@ -408,20 +408,8 @@ func (p *Provider) handleListItemUpdate(call *toolspec.ToolCall) (*toolspec.Resu
 	if err != nil {
 		return &toolspec.Result{ForLLM: err.Error(), IsError: true}, nil
 	}
-	clearTags := false
-	if val, ok := args["clear_tags"]; ok {
-		if b, ok := val.(bool); ok {
-			clearTags = b
-		}
-	}
-
-	// Parse complete field (optional boolean pointer)
-	var complete *bool
-	if val, ok := args["complete"]; ok {
-		if b, ok := val.(bool); ok {
-			complete = &b
-		}
-	}
+	clearTags := parseBool(args, "clear_tags", false)
+	complete := optionalBool(args, "complete")
 
 	if err := p.lists.UpdateItem(source, project, playbook, listName, itemID, title, content, sourceDoc, section, tags, clearTags, complete); err != nil {
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
@@ -531,7 +519,7 @@ func (p *Provider) handleListItemSearch(call *toolspec.ToolCall) (*toolspec.Resu
 	query := parseString(call.Args, "query", "")
 	sourceDoc := parseString(call.Args, "source_doc", "")
 	section := parseString(call.Args, "section", "")
-	completeFilter := parseString(call.Args, "complete", "")
+	completeFilter := completeFilterArg(call.Args)
 	offset := int(parseFloat64(call.Args, "offset", 0))
 	limit := int(parseFloat64(call.Args, "limit", 0))
 

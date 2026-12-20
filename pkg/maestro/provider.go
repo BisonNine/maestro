@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	"go.bison9.com/maestro/config"
@@ -292,6 +293,25 @@ func parseFloat64(args map[string]any, key string, def float64) float64 {
 		return f
 	}
 	return def
+}
+
+// optionalBool reads an optional boolean argument in the forms toBool
+// accepts; nil means it was left out (absent, null, or empty text).
+func optionalBool(args map[string]any, key string) *bool {
+	if b, ok := toBool(args[key]); ok {
+		return &b
+	}
+	return nil
+}
+
+// completeFilterArg reads the optional complete filter of list_get_summary and
+// list_item_search as the lists service takes it: "true", "false", or ""
+// for no filter.
+func completeFilterArg(args map[string]any) string {
+	if b := optionalBool(args, "complete"); b != nil {
+		return strconv.FormatBool(*b)
+	}
+	return ""
 }
 
 // parseBool reads a boolean argument in the forms toBool accepts.

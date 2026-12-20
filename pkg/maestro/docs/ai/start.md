@@ -265,7 +265,7 @@ When you have **many similar tasks** that can run independently:
 **Parallel vs Sequential Execution**:
 - Set `parallel=true` on the taskset for concurrent execution (uses `runner.max_concurrent` from config)
 - Set `parallel=false` (default) for sequential execution
-- Override at runtime: `task_run(..., parallel="true")` or `parallel="false"`
+- Override at runtime: `task_run(..., parallel=true)` or `parallel=false`
 
 **Worker LLM Configuration**: If a worker task needs to call Maestro tools (create lists, read files, etc.), the LLM must have MCP access to Maestro. Configure command-type LLMs like Claude Code (`claude`), OpenAI Codex (`codex`), or Google Gemini CLI (`gemini`) in headless mode with `--mcp-config` pointing to a Maestro configuration. If the LLM does not have MCP access to Maestro, the task prompt must be self-contained with all necessary context injected upfront.
 
@@ -287,7 +287,7 @@ list_create_tasks(
   prompt="Analyze this requirement..."
 )
 
-# 3. Run tasks (uses taskset's parallel setting, or override with parallel="false")
+# 3. Run tasks (uses taskset's parallel setting, or override with parallel=false)
 task_run(project="my-project", path="analysis")
 
 # 4. Check status
