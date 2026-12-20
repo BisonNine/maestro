@@ -494,16 +494,25 @@ func (s *Service) Create(source, project, playbook, listName, name, description 
 		items = []global.ListItem{}
 	}
 
-	// Check for duplicate IDs in initial items
+	// Explicit ids must be unique; items without one get an id as AddItem
+	// assigns it, after every explicit id is known so none is reused.
 	idSet := make(map[string]bool)
 	for i, item := range items {
 		if err := validateItem(&items[i]); err != nil {
 			return fmt.Errorf("invalid item at index %d: %w", i, err)
 		}
+		if item.ID == "" {
+			continue
+		}
 		if idSet[item.ID] {
 			return fmt.Errorf("duplicate item id: %s", item.ID)
 		}
 		idSet[item.ID] = true
+	}
+	for i := range items {
+		if items[i].ID == "" {
+			items[i].ID = generateItemID(items)
+		}
 	}
 
 	now := time.Now()

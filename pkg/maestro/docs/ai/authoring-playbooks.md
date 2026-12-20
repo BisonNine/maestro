@@ -1112,6 +1112,8 @@ QA schemas verify the worker's output. **Document verification is mandatory** - 
 
 Markdown templates transform JSON results into human-readable report sections. They use Go template syntax with field names matching the JSON schema.
 
+Maestro also gives every template these values: `_task_id`, `_task_title`, `_task_type`, `_task_status`, `_qa_enabled` (true when the task has QA enabled), and `_qa_verdict` (`pass`, `fail`, or `escalate`; empty until QA has given a verdict). Worker templates also get `_qa_result`, the QA response parsed from JSON. To show QA status, test `_qa_enabled` first, so a task without QA is not shown as failed; `templates/default-worker-report.md` in the reference shows how.
+
 **Worker report template (`templates/worker_report.md`):**
 
 ```markdown

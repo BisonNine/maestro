@@ -930,7 +930,7 @@ Lists are structured JSON files for managing collections of items.
 
 | Tool | Purpose |
 |------|---------|
-| `list_create` | Create a new list, optionally with initial `items` (each with its own unique `id`) |
+| `list_create` | Create a new list, optionally with initial `items` (an item without an `id` gets one as `list_item_add` assigns it; two items with the same `id` are refused) |
 | `list_get` | Get full list with items |
 | `list_get_summary` | Get list summary with truncation |
 | `list_list` | List all lists |
@@ -948,6 +948,8 @@ Lists are structured JSON files for managing collections of items.
 | `list_item_rename` | Rename an item's ID |
 | `list_item_remove` | Remove an item |
 | `list_item_search` | Search items by `query`, `source_doc`, `section`, `tags` (an item must have all of them), and `complete` |
+
+`tags` must be an array of strings; any other value is refused (`tags must be an array of strings`, `tags[N] must be a string`).
 
 ### Creating Tasks from Lists
 
@@ -1726,6 +1728,8 @@ task_report(
 
 Produces structured JSON for programmatic processing.
 
+`format` is `markdown` (the default; `md` is the same) or `json`. Any other value is refused: `invalid format "<value>": must be one of markdown, md, json`.
+
 ### Template Rendering
 
 Reports use templates configured at the task set level:
@@ -1736,6 +1740,8 @@ Reports use templates configured at the task set level:
 | `qa_report_template` | Format QA JSON results for the report |
 
 Templates receive the parsed JSON from worker/QA responses. Field names in templates must match the JSON schema fields exactly.
+
+Maestro adds these values for every template: `_task_id`, `_task_title`, `_task_type`, `_task_status`, `_qa_enabled` (true when the task has QA enabled), and `_qa_verdict` (`pass`, `fail`, or `escalate`; empty until QA has given a verdict). Worker templates also get `_qa_result`, the QA response parsed from JSON.
 
 ### QA in Reports
 

@@ -35,8 +35,9 @@ starts with 0.5.16; earlier versions are not recorded here.
   stored in the record), not used yet.
 - Arguments the tools already accepted are now declared in their schemas, so
   clients and models can discover them: `items` on `list_create` (initial
-  items, each with its own unique `id`), `tags` on `list_item_add`,
-  `list_item_update`, and `list_item_search`, `task` on `project_log_append`
+  items; an item without an `id` gets one as `list_item_add` assigns it),
+  `tags` on `list_item_add`, `list_item_update`, and `list_item_search`,
+  `task` on `project_log_append`
   and `project_log_get` (a task's own log instead of the project log), and
   `qa_verdict` on `task_report` (`pass`, `fail`, or `escalate`).
 - `task_report` now applies `qa_passed`: `true` filters on QA verdict `pass`
@@ -100,3 +101,27 @@ starts with 0.5.16; earlier versions are not recorded here.
 - After `taskset_reset` with `delete_results`, a re-run in the same session
   carried the earlier execution's history into the new result file. A task
   starting a new execution now starts a new history.
+- **BREAKING:** `list_item_add`, `list_item_update`, and `list_item_search`
+  refuse a `tags` value that is not an array of strings (`tags must be an
+  array of strings`, or `tags[N] must be a string` for an element that is
+  not a string). Before, such a value was quietly ignored, so the item was
+  saved without the tags or the search ran without the tag filter, and a
+  `null` element was stored as an empty tag. Migration: pass `tags` as an
+  array of strings.
+- `list_create` gives an initial item without an `id` one as
+  `list_item_add` does (`item-001`, `item-002`, and so on), never one that an
+  explicit `id` in the same call already uses. Before, two such items were
+  refused as `duplicate item id: ` (naming no id), and a single one was
+  stored with an empty id. Two items with the same explicit `id` are still
+  refused: `duplicate item id: <id>`.
+- **BREAKING:** `task_report` refuses an unknown `format` (`invalid format
+  "<value>": must be one of markdown, md, json`) and declares those values
+  in its schema. Before, any other value quietly produced markdown.
+  Migration: use `markdown` (or `md`) or `json`.
+- The reference template `templates/default-worker-report.md` showed every
+  task's QA as failed and printed `<no value>` for most fields, because it
+  used names the reporter does not provide. It now shows the fields of the
+  default worker response, and QA as passed, failed, escalated, not reviewed
+  yet, or not enabled. To make that possible, report templates get a new
+  value, `_qa_enabled` (true when the task has QA enabled), beside
+  `_qa_verdict`. Templates copied from the old default need the same change.

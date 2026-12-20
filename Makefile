@@ -7,11 +7,13 @@
 #   make clean    remove build output, test artifacts and the Go test cache
 #   make install  install the built binary: /usr/local/bin when run as root,
 #                 otherwise ~/bin (which must already exist)
+#   make update   update all dependencies to their latest versions; run
+#                 make test afterwards
 #
 # test.sh needs probe (MCPProbe), jq and zip on PATH; it reports the missing
 # tool and exits non-zero rather than skipping.
 
-.PHONY: all test build clean install fmt vet lint govulncheck
+.PHONY: all test build clean install fmt vet lint govulncheck update
 
 BINARY   := maestro
 GO       ?= go
@@ -79,3 +81,8 @@ vet:
 
 lint:
 	golangci-lint run ./...
+
+## update: update all dependencies to their latest versions.
+update:
+	$(GO) get -u ./...
+	$(GO) mod tidy

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"go.bison9.com/agent/toolspec"
 	"go.bison9.com/maestro/global"
 )
 
@@ -229,4 +230,146 @@ func TestTaskReport_QAVerdictEnum(t *testing.T) {
 		}
 	}
 	t.Fatal("task_report does not declare qa_verdict")
+}
+
+// TestListItemTags_Malformed: list_item_add, list_item_update, and
+// list_item_search refuse a tags value that is not an array of strings,
+// naming what is wrong, instead of ignoring it; absent or null tags are
+// accepted.
+func TestListItemTags_Malformed(t *testing.T) {
+	p := newKnowledgeProvider(t, false)
+	if res, err := p.handleListCreate(call(decodeArgs(t, `{"source":"project","project":"kp","list":"tags","name":"N","items":[{"id":"a","title":"A","content":"x","tags":["keep"]}]}`))); err != nil || res.IsError {
+		t.Fatalf("create list: %v %+v", err, res)
+	}
+	tools := []struct {
+		name   string
+		handle func(*toolspec.ToolCall) (*toolspec.Result, error)
+		args   string
+	}{
+		{"add", p.handleListItemAdd, `"title":"B","content":"y"`},
+		{"update", p.handleListItemUpdate, `"id":"a"`},
+		{"search", p.handleListItemSearch, ``},
+	}
+	tests := []struct {
+		name      string
+		tags      string
+		wantError string
+	}{
+		{"null", `null`, ""},
+		{"array of strings", `["keep"]`, ""},
+		{"string", `"keep,other"`, "tags must be an array of strings"},
+		{"object", `{"keep":true}`, "tags must be an array of strings"},
+		{"number element", `["keep",1]`, "tags[1] must be a string"},
+		{"null element", `[null]`, "tags[0] must be a string"},
+	}
+	for _, tool := range tools {
+		for _, tc := range tests {
+			t.Run(tool.name+"/"+tc.name, func(t *testing.T) {
+				args := `{"source":"project","project":"kp","list":"tags","tags":` + tc.tags
+				if tool.args != "" {
+					args += "," + tool.args
+				}
+				res, err := tool.handle(call(decodeArgs(t, args+"}")))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.wantError == "" {
+					if res.IsError {
+						t.Fatalf("refused: %s", res.ForLLM)
+					}
+					return
+				}
+				if !res.IsError || res.ForLLM != tc.wantError {
+					t.Fatalf("got %q (IsError=%v), want error %q", res.ForLLM, res.IsError, tc.wantError)
+				}
+			})
+		}
+	}
+	item, err := p.lists.GetItem("project", "kp", "", "tags", "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(item.Tags, []string{"keep"}) {
+		t.Errorf("tags = %v after refused updates, want [keep]", item.Tags)
+	}
+}
+
+// TestListCreate_ItemIDs: list_create gives initial items without an id an
+// id the way list_item_add does, never one an explicit id already uses, and
+// refuses two items with the same explicit id, naming it.
+func TestListCreate_ItemIDs(t *testing.T) {
+	tests := []struct {
+		name      string
+		items     string
+		wantIDs   []string
+		wantError string
+	}{
+		{"no ids", `[{"title":"A","content":"x"},{"title":"B","content":"y"}]`, []string{"item-001", "item-002"}, ""},
+		{"mixed", `[{"title":"A","content":"x"},{"id":"item-002","title":"B","content":"y"},{"id":"alice","title":"C","content":"z"}]`, []string{"item-003", "item-002", "alice"}, ""},
+		{"duplicate explicit ids", `[{"id":"bob","title":"A","content":"x"},{"id":"bob","title":"B","content":"y"}]`, nil, "duplicate item id: bob"},
+	}
+	p := newKnowledgeProvider(t, false)
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			listName := "ids-" + strconv.Itoa(i)
+			res, err := p.handleListCreate(call(decodeArgs(t, `{"source":"project","project":"kp","list":"`+listName+`","name":"N","items":`+tc.items+`}`)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantError != "" {
+				if !res.IsError || res.ForLLM != tc.wantError {
+					t.Fatalf("got %q (IsError=%v), want error %q", res.ForLLM, res.IsError, tc.wantError)
+				}
+				return
+			}
+			if res.IsError {
+				t.Fatalf("refused: %s", res.ForLLM)
+			}
+			list, err := p.lists.Get("project", "kp", "", listName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, item := range list.Items {
+				got = append(got, item.ID)
+			}
+			if !reflect.DeepEqual(got, tc.wantIDs) {
+				t.Errorf("ids = %v, want %v", got, tc.wantIDs)
+			}
+		})
+	}
+}
+
+// TestTaskReport_Format: task_report declares the formats it accepts and
+// refuses any other instead of producing markdown.
+func TestTaskReport_Format(t *testing.T) {
+	p := newStateProvider(t)
+	for _, format := range []string{"markdown", "md", "json"} {
+		res, err := p.handleTaskReport(call(decodeArgs(t, `{"project":"`+stateProject+`","format":"`+format+`"}`)))
+		if err != nil || res.IsError {
+			t.Fatalf("format %s refused: %v %+v", format, err, res)
+		}
+	}
+	res, err := p.handleTaskReport(call(decodeArgs(t, `{"project":"`+stateProject+`","format":"html"}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `invalid format "html": must be one of markdown, md, json`
+	if !res.IsError || res.ForLLM != want {
+		t.Fatalf("got %q (IsError=%v), want error %q", res.ForLLM, res.IsError, want)
+	}
+	for _, def := range p.getToolDefinitions() {
+		if def.Name != global.ToolTaskReport {
+			continue
+		}
+		for _, prm := range def.Parameters {
+			if prm.Name == "format" {
+				if want := []any{"markdown", "md", "json"}; !reflect.DeepEqual(prm.Enum, want) {
+					t.Errorf("format enum = %v, want %v", prm.Enum, want)
+				}
+				return
+			}
+		}
+	}
+	t.Fatal("task_report does not declare format")
 }

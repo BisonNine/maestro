@@ -1709,6 +1709,11 @@ run_test_expect_fail "7.4.7 Error - qa_passed and qa_verdict disagree" \
     "{\"project\":\"$TEST_PROJECT\",\"qa_passed\":true,\"qa_verdict\":\"fail\"}" \
     "give one of them"
 
+run_test_expect_fail "7.4.8 Error - unknown report format" \
+    "task_report" \
+    "{\"project\":\"$TEST_PROJECT\",\"format\":\"html\"}" \
+    "must be one of markdown, md, json"
+
 print_subsection "7.5 Reset Task Set"
 run_test "7.5.1 Reset task set (mode=all)" \
     "taskset_reset" \
@@ -2079,6 +2084,21 @@ run_test_expect_fail "11.2.12 Error - item field of the wrong type" \
     '{"list":"bad-items","name":"Bad","project":"list-test-proj","items":[{"id":"s-1","title":"First","content":"One","tags":"alpha"}]}' \
     "items\[0\].tags must be an array of strings"
 
+run_test "11.2.13 Create list with initial items without ids" \
+    "list_create" \
+    '{"list":"unnamed","name":"Unnamed","project":"list-test-proj","items":[{"title":"First","content":"One"},{"title":"Second","content":"Two"}]}' \
+    '"created":true'
+
+run_test "11.2.14 Verify initial items without ids got generated ids" \
+    "list_item_get" \
+    '{"list":"unnamed","project":"list-test-proj","id":"item-002"}' \
+    '"title":"Second"'
+
+run_test_expect_fail "11.2.15 Error - initial items with the same id" \
+    "list_create" \
+    '{"list":"dup-ids","name":"Dup","project":"list-test-proj","items":[{"id":"s-1","title":"First","content":"One"},{"id":"s-1","title":"Second","content":"Two"}]}' \
+    "duplicate item id: s-1"
+
 print_subsection "11.3 List Item Operations"
 run_test "11.3.1 Add item to list (auto-generates ID)" \
     "list_item_add" \
@@ -2269,6 +2289,21 @@ run_test "11.4.8.5 Search by the new tag" \
     "list_item_search" \
     '{"list":"requirements","project":"list-test-proj","tags":["tag-c"]}' \
     '"total_count":1'
+
+run_test_expect_fail "11.4.8.5a Error - add with tags not an array" \
+    "list_item_add" \
+    '{"list":"requirements","project":"list-test-proj","title":"Bad tags","content":"Bad","tags":"tag-a,tag-b"}' \
+    "tags must be an array of strings"
+
+run_test_expect_fail "11.4.8.5b Error - update with a tag that is not a string" \
+    "list_item_update" \
+    '{"list":"requirements","project":"list-test-proj","id":"item-005","tags":[1]}' \
+    "tags\[0\] must be a string"
+
+run_test_expect_fail "11.4.8.5c Error - search with tags not an array" \
+    "list_item_search" \
+    '{"list":"requirements","project":"list-test-proj","tags":"tag-c"}' \
+    "tags must be an array of strings"
 
 run_test "11.4.8.6 Remove the tagged item" \
     "list_item_remove" \

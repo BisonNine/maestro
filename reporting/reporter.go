@@ -303,6 +303,7 @@ func (r *Reporter) renderQAResult(task TaskReport, templatePath, templateSource 
 	data["_task_title"] = task.Title
 	data["_task_type"] = task.Type
 	data["_task_status"] = task.WorkStatus
+	data["_qa_enabled"] = task.QAEnabled
 	data["_qa_verdict"] = task.QAVerdict
 
 	// Load and execute template
@@ -347,6 +348,7 @@ func (r *Reporter) renderTaskResult(task TaskReport, templatePath, templateSourc
 	data["_task_title"] = task.Title
 	data["_task_type"] = task.Type
 	data["_task_status"] = task.WorkStatus
+	data["_qa_enabled"] = task.QAEnabled
 	data["_qa_verdict"] = task.QAVerdict
 
 	// Add QA result as parsed JSON for template access

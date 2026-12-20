@@ -231,6 +231,12 @@ func (p *Provider) handleTaskReport(call *toolspec.ToolCall) (*toolspec.Result, 
 		return nil, fmt.Errorf("%s", "project is required")
 	}
 
+	switch format {
+	case "", "markdown", "md", "json":
+	default:
+		return &toolspec.Result{ForLLM: fmt.Sprintf("invalid format %q: must be one of markdown, md, json", format), IsError: true}, nil
+	}
+
 	switch qaVerdict {
 	case "", global.QAVerdictPass, global.QAVerdictFail, global.QAVerdictEscalate:
 	default:
@@ -319,9 +325,7 @@ func (p *Provider) handleTaskReport(call *toolspec.ToolCall) (*toolspec.Result, 
 	switch format {
 	case "json":
 		content, err = reporter.GenerateJSON(report)
-	case "markdown", "md":
-		content, err = reporter.GenerateHierarchicalMarkdown(report)
-	default:
+	default: // markdown, md, or empty
 		content, err = reporter.GenerateHierarchicalMarkdown(report)
 	}
 

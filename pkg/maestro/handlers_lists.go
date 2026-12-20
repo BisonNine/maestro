@@ -163,6 +163,33 @@ func listItemsArg(args map[string]any) ([]global.ListItem, error) {
 	return items, nil
 }
 
+// listTagsArg reads the optional tags argument of list_item_add,
+// list_item_update, and list_item_search: an array of strings. Absent or null
+// means no tags. A malformed value is an error that names what is wrong.
+func listTagsArg(args map[string]any) ([]string, error) {
+	raw, ok := args["tags"]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return nil, fmt.Errorf("tags must be an array of strings")
+	}
+	var elems []json.RawMessage
+	if err := json.Unmarshal(data, &elems); err != nil {
+		return nil, fmt.Errorf("tags must be an array of strings")
+	}
+	tags := make([]string, 0, len(elems))
+	for i, elem := range elems {
+		var tag *string
+		if err := json.Unmarshal(elem, &tag); err != nil || tag == nil {
+			return nil, fmt.Errorf("tags[%d] must be a string", i)
+		}
+		tags = append(tags, *tag)
+	}
+	return tags, nil
+}
+
 func (p *Provider) handleListDelete(call *toolspec.ToolCall) (*toolspec.Result, error) {
 	source := parseString(call.Args, "source", "")
 	project := parseString(call.Args, "project", "")
@@ -308,13 +335,9 @@ func (p *Provider) handleListItemAdd(call *toolspec.ToolCall) (*toolspec.Result,
 		return nil, fmt.Errorf("%s", "content parameter is required")
 	}
 
-	// Parse tags
-	var tags []string
-	args := call.Args
-	if val, ok := args["tags"]; ok {
-		if tagsData, err := json.Marshal(val); err == nil {
-			_ = json.Unmarshal(tagsData, &tags)
-		}
+	tags, err := listTagsArg(call.Args)
+	if err != nil {
+		return &toolspec.Result{ForLLM: err.Error(), IsError: true}, nil
 	}
 
 	item := &global.ListItem{
@@ -381,14 +404,11 @@ func (p *Provider) handleListItemUpdate(call *toolspec.ToolCall) (*toolspec.Resu
 		}
 	}
 
-	// Parse tags
-	var tags []string
-	clearTags := false
-	if val, ok := args["tags"]; ok {
-		if tagsData, err := json.Marshal(val); err == nil {
-			_ = json.Unmarshal(tagsData, &tags)
-		}
+	tags, err := listTagsArg(args)
+	if err != nil {
+		return &toolspec.Result{ForLLM: err.Error(), IsError: true}, nil
 	}
+	clearTags := false
 	if val, ok := args["clear_tags"]; ok {
 		if b, ok := val.(bool); ok {
 			clearTags = b
@@ -521,13 +541,9 @@ func (p *Provider) handleListItemSearch(call *toolspec.ToolCall) (*toolspec.Resu
 		return nil, fmt.Errorf("%s", "list parameter is required")
 	}
 
-	// Parse tags
-	var tags []string
-	args := call.Args
-	if val, ok := args["tags"]; ok {
-		if tagsData, err := json.Marshal(val); err == nil {
-			_ = json.Unmarshal(tagsData, &tags)
-		}
+	tags, err := listTagsArg(call.Args)
+	if err != nil {
+		return &toolspec.Result{ForLLM: err.Error(), IsError: true}, nil
 	}
 
 	result, err := p.lists.SearchItems(source, project, playbook, listName, query, sourceDoc, section, tags, completeFilter, offset, limit)
