@@ -1,6 +1,6 @@
 # Maestro
 
-Development status: Beta
+Status: released. Changes are recorded in `CHANGELOG.md`.
 
 A Go-based MCP (Model Context Protocol) server that provides general-purpose orchestration capabilities for LLMs. Maestro implements a three-domain architecture (Reference, Playbooks, Projects), project-scoped task management with automated runner execution, and multi-LLM dispatch functionality for complex, multi-step analysis workflows.
 
@@ -259,8 +259,8 @@ The runner handles rate limiting, retries, and result aggregation automatically.
 
 ## Documentation
 
-- `reference/readme.md` - LLM workflow guidance
-- `docs/technical.md` - Full technical reference
+- `pkg/maestro/docs/ai/start.md` - LLM workflow guidance (served in the reference as `start.md`; the `start_here` tool returns it)
+- `docs/human/technical.md` - Full technical reference
 - `CHANGELOG.md` - Changes by version, starting with 0.5.16
 
 ## Development

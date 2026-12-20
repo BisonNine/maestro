@@ -96,3 +96,74 @@ func TestDefaultQAReport_Renders(t *testing.T) {
 		}
 	}
 }
+
+// TestShippedTemplates_Tables: every shipped report template, rendered with
+// realistic data, produces well-formed Markdown tables: after the header and
+// separator, every row starts with "|" and has as many columns as the
+// header.
+func TestShippedTemplates_Tables(t *testing.T) {
+	const work = `{"item_id":"5.1","requirement":"Leadership","status":"complete","test":"Read the plan","evidence":[{"num":1,"document":"plan.md","section":"5.1","path":"evidence/plan.md"},{"num":2,"document":"review.md","section":"2"}],"observations":"Signed by Alice","requests":"None","summary":"Alice's summary","rationale":"Bob's rationale"}`
+	const qa = `{"item_id":"5.1","verdict":"fail","document_verification":[{"evidence_num":1,"document":"plan.md","section":"5.1","exists":true,"supports_finding":true},{"evidence_num":2,"document":"review.md","section":"2","exists":false,"supports_finding":false}],"comments":"Checked by Bob","issues":[{"type":"evidence_not_found","description":"review.md is missing","severity":"major"}],"auto_fail_reasons":["document_not_found"]}`
+	task := TaskReport{ID: 7, Title: "Check 5.1", WorkStatus: global.ExecutionStatusDone, WorkResult: work, QAResult: qa, QAEnabled: true, QAVerdict: global.QAVerdictFail}
+
+	entries, err := os.ReadDir(shippedTemplatesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := New(nil, WithProjectLoader(shippedTemplateLoader))
+	checked := 0
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, "-report.md") {
+			continue
+		}
+		checked++
+		t.Run(name, func(t *testing.T) {
+			var out, raw string
+			if strings.Contains(name, "-qa-") {
+				out, raw = r.RenderQAWithTemplate(task, name), qa
+			} else {
+				out, raw = r.RenderWithTemplate(task, name), work
+			}
+			if out == raw {
+				t.Fatal("template was not rendered")
+			}
+			checkMarkdownTables(t, out)
+		})
+	}
+	if checked == 0 {
+		t.Fatal("no shipped report templates found")
+	}
+}
+
+// checkMarkdownTables fails t for a table whose body rows do not start with
+// "|" or do not have the header's column count. A table starts at a line
+// beginning with "|" followed by a separator line, and ends at a blank line.
+func checkMarkdownTables(t *testing.T, out string) {
+	t.Helper()
+	lines := strings.Split(out, "\n")
+	for i := 0; i+1 < len(lines); i++ {
+		header := strings.TrimSpace(lines[i])
+		if !strings.HasPrefix(header, "|") || !strings.HasPrefix(strings.TrimSpace(lines[i+1]), "|-") {
+			continue
+		}
+		cols := strings.Count(header, "|")
+		rows := 0
+		j := i + 2
+		for ; j < len(lines) && strings.TrimSpace(lines[j]) != ""; j++ {
+			row := strings.TrimSpace(lines[j])
+			if !strings.HasPrefix(row, "|") {
+				t.Errorf("table row %q does not start with |", row)
+				continue
+			}
+			if got := strings.Count(row, "|"); got != cols {
+				t.Errorf("table row %q has %d separators, header has %d", row, got, cols)
+			}
+			rows++
+		}
+		if rows == 0 {
+			t.Errorf("table %q has no rows in:\n%s", header, out)
+		}
+		i = j
+	}
+}

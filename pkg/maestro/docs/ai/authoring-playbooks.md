@@ -1114,6 +1114,8 @@ Markdown templates transform JSON results into human-readable report sections. T
 
 Maestro also gives every template these values: `_task_id`, `_task_title`, `_task_type`, `_task_status`, `_qa_enabled` (true when the task has QA enabled), and `_qa_verdict` (`pass`, `fail`, or `escalate`; empty until QA has given a verdict). Worker templates also get `_qa_result`, the QA response parsed from JSON. To show QA status, test `_qa_enabled` first, so a task without QA is not shown as failed; `templates/default-worker-report.md` in the reference shows how.
 
+Maestro looks a report template path up in the playbook (for `playbook-name/path/file.md`), then the project's files, then the reference, and uses the first file found. So `worker_report_template="templates/default-worker-report.md"` and `qa_report_template="templates/default-qa-report.md"` use the shipped defaults without copying them, and a file of the same path in your playbook or project replaces them.
+
 **Worker report template (`templates/worker_report.md`):**
 
 ```markdown

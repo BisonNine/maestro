@@ -360,6 +360,16 @@ Task set paths use lowercase alphanumeric characters with hyphens and underscore
 
 Examples: `analysis`, `analysis/security`, `qa/verification`
 
+### Argument Types
+
+Every tool refuses an argument whose value is not of the type its schema
+declares, and runs nothing: `<name> must be a string`, `<name> must be a
+number`, or `<name> must be true or false`. A number may also be given as
+text that parses as one (`"3"`), and a boolean as the text `true` or `false`.
+An argument left out, or given as `null`, takes its default. Arrays and
+objects are checked by the tool, whose error names the element that is wrong
+(for example `tags[1] must be a string`).
+
 ---
 
 ## 4. Reference Domain
@@ -1425,6 +1435,22 @@ Schemas use JSON Schema draft-07:
   "additionalProperties": true
 }
 ```
+
+### Report Template Lookup
+
+A `worker_report_template` or `qa_report_template` path, and each file a
+template manifest names, is looked up in this order, and the first file found
+is used:
+
+1. the playbook, for a path of the form `playbook-name/path/file.md`;
+2. the project's files;
+3. the reference, which ships `templates/default-worker-report.md` and
+   `templates/default-qa-report.md`.
+
+So the shipped defaults can be named directly, with no copy, and a file of
+the same path in a playbook or the project always replaces the shipped one.
+A template that is found but does not parse is not replaced by a later one:
+the report shows the raw result instead.
 
 ### Markdown Template Format
 

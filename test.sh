@@ -1714,6 +1714,11 @@ run_test_expect_fail "7.4.8 Error - unknown report format" \
     "{\"project\":\"$TEST_PROJECT\",\"format\":\"html\"}" \
     "must be one of markdown, md, json"
 
+run_test_expect_fail "7.4.9 Error - report format is not a string" \
+    "task_report" \
+    "{\"project\":\"$TEST_PROJECT\",\"format\":5}" \
+    "format must be a string"
+
 print_subsection "7.5 Reset Task Set"
 run_test "7.5.1 Reset task set (mode=all)" \
     "taskset_reset" \
@@ -2048,6 +2053,11 @@ run_test "11.2.5 Get list summary" \
     "list_get_summary" \
     '{"list":"requirements","project":"list-test-proj"}' \
     '"item_count":0'
+
+run_test_expect_fail "11.2.5a Error - list summary limit is not a number" \
+    "list_get_summary" \
+    '{"list":"requirements","project":"list-test-proj","limit":"many"}' \
+    "limit must be a number"
 
 run_test "11.2.6 Create list in playbook" \
     "list_create" \

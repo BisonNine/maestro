@@ -196,3 +196,26 @@ starts with 0.5.16; earlier versions are not recorded here.
 - A task interrupted during the revision that a QA verdict `fail` asked for
   looked finished (work `done`) and was never revised. The revision now
   runs when the run is resumed or re-run.
+- **BREAKING:** Every tool refuses an argument whose value is not of the
+  type its schema declares, and runs nothing: `<name> must be a string`,
+  `<name> must be a number`, or `<name> must be true or false`. Before, such
+  a value was quietly replaced by the argument's default (for example
+  `task_report` with `format` 5 produced markdown, and `parallel` given as a
+  boolean to `taskset_update`, which declares it as text, changed nothing).
+  A number given as text that parses as one, and a boolean given as the text
+  `true` or `false`, are still accepted. Migration: send each argument as
+  the type its schema declares; `parallel` and `skip_validation` on
+  `taskset_update`, `parallel` on `task_run`, and `complete` on
+  `list_get_summary` and `list_item_search` take the text `"true"` or
+  `"false"`.
+- Report templates, and the files a template manifest names, are looked up
+  in the playbook (for a `playbook-name/path/file.md` path), then the
+  project's files, then the reference, and the first file found is used.
+  Before, the reference was never searched, so the shipped
+  `templates/default-worker-report.md` and `templates/default-qa-report.md`
+  rendered nothing until copied. A playbook or project file of the same
+  path still replaces the shipped one, and a template that is found but
+  does not parse is not replaced by a later one.
+- The document verification table of the reference template
+  `templates/default-qa-report.md` was broken: each row started with `- `,
+  so it did not render as a table.

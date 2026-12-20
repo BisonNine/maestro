@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"strconv"
 	"strings"
 
 	"go.bison9.com/maestro/config"
@@ -196,7 +195,7 @@ func (p *Provider) RegisterTools(deps toolspec.Deps) []toolspec.ToolDefinition {
 			defs = withToolParamDescription(defs, global.ToolFileImport, "source", hostImportSourceDescription)
 		}
 	}
-	return defs
+	return withArgTypeChecks(defs)
 }
 
 // hostImportSourceDescription replaces file_import's "anywhere on the
@@ -287,32 +286,18 @@ func parseString(args map[string]any, key string, def string) string {
 	return def
 }
 
+// parseFloat64 reads a number argument in the forms toFloat64 accepts.
 func parseFloat64(args map[string]any, key string, def float64) float64 {
-	if val, ok := args[key]; ok {
-		switch v := val.(type) {
-		case float64:
-			return v
-		case float32:
-			return float64(v)
-		case int:
-			return float64(v)
-		case string:
-			if f, err := strconv.ParseFloat(v, 64); err == nil {
-				return f
-			}
-		}
+	if f, ok := toFloat64(args[key]); ok {
+		return f
 	}
 	return def
 }
 
+// parseBool reads a boolean argument in the forms toBool accepts.
 func parseBool(args map[string]any, key string, def bool) bool {
-	if val, ok := args[key]; ok {
-		if b, ok := val.(bool); ok {
-			return b
-		}
-		if s, ok := val.(string); ok {
-			return strings.ToLower(s) == "true"
-		}
+	if b, ok := toBool(args[key]); ok {
+		return b
 	}
 	return def
 }

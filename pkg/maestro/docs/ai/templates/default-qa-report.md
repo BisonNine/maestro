@@ -7,7 +7,7 @@
 {{if .document_verification}}
 | # | Document | Section | Exists | Supports |
 |---|----------|---------|--------|----------|
-{{range .document_verification}}- | {{.evidence_num}} | {{.document}} | {{.section}} | {{if .exists}}✅{{else}}❌{{end}} | {{if .supports_finding}}✅{{else}}❌{{end}} |
+{{range .document_verification}}| {{.evidence_num}} | {{.document}} | {{.section}} | {{if .exists}}✅{{else}}❌{{end}} | {{if .supports_finding}}✅{{else}}❌{{end}} |
 {{end}}
 {{else}}
 *No document verification data available*
