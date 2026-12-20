@@ -1136,10 +1136,23 @@ were all deleted is removed.
 
 A `task_run` whose path covers every task set of an interrupted run (same
 type, path a prefix of each) **supersedes** it: the cut-off call is given
-back, the record is removed, the log says
-`Interrupted run <id> superseded by a new run`, and the new run also reports
-on the old run's task sets. A `task_run` that does not cover it leaves it
-alone.
+back, the new run takes over the old run's task sets and reports on them
+(also when it finds no task left to run), and then the old record is
+removed and the log says `Interrupted run <id> superseded by a new run`. The
+new run records the old run's task sets and id before the old record goes,
+so if its process stops in between, `Recover` removes the old record and
+resumes the new run. A `task_run` that is refused (for example by template
+validation) or that does not cover the interrupted run leaves it as it was.
+
+Every run that does work tells whoever started it when it ends, once per
+task set it owes, whatever earlier runs of the same task sets sent (for
+example a give-up notice, or a run that failed its pre-flight check). A
+resumed run does not repeat a task set it reported on before the restart.
+
+A `task_run` does not run the task of a dispatch in progress, even when its
+path covers the dispatch's task set; an interrupted dispatch is continued by
+a covering `task_run` as above. From its second round on, a run works only
+on the task sets it took at the start.
 
 `task_status` lists the project's runs that are not plain completed runs
 under `runs`, each with `id`, `kind`, `path`, `state` (`running`,
@@ -1162,6 +1175,20 @@ stays held (so `project_rename` and `project_delete` still refuse). It is not
 a run in progress and `task_status` does not list it. After a restart,
 `Recover` with `Resume: true` hands the unconfirmed notifications, and only
 those, to the host again unchanged.
+
+Delivery is **at least once**. A notification is recorded as owed before it
+is handed over, and as handed over (or confirmed) only after, so a stop in
+between hands it over again after the restart. Never the other way: a
+notification is not lost to avoid a duplicate. A host that must not show one
+twice can drop a repeat by its `run_id` and `path`; a re-sent notification
+awaiting confirmation is byte-for-byte the same.
+
+`Runner.Delivered` may be called on any Runner of the process that uses the
+same base directory (for example a new one built after a configuration
+change): the run is found by its record. A run whose process stopped is
+confirmed through its record on disk. Only a run held by another live
+process cannot be confirmed from here; it is handed over again after that
+process restarts.
 
 #### Host API for recovery
 
@@ -1188,6 +1215,27 @@ recovery with these, all additive:
   `Abandon: "<reason>"` to decline it (for example when the agent that
   started it is gone). Maestro cannot tell whether a run was started from
   inside another run; the host decides that from the target.
+
+What the host must take care of:
+
+- `Attach` must return a `Notify` for every run it does not abandon. A run
+  resumed without one finishes but tells nobody. Notifications already owed
+  (awaiting confirmation, or a give-up notice not yet handed over) are kept
+  until a later `Recover` gets a `Notify`.
+- `Deliver` and the sinks are called synchronously: on the run's goroutine,
+  and on the goroutine calling `Recover` (give-up notices and re-sent
+  notifications). The code calling `Recover` must not hold a lock that
+  `Deliver` needs.
+- `Attach` is called on every `Recover` while a run waits out its
+  `ResumeDelay`, with the run's record locked. Keep it cheap and free of side
+  effects. Calling `Recover` or starting a run from inside it is safe.
+- `Recover` covers only the base directory of the Runner it is called on.
+  A host with several base directories (for example one per agent) must
+  build a Runner for each and call `Recover` on each, including those whose
+  tools have not been used since start-up. Agents sharing a base directory
+  share its runs: one agent's Runner may resume a run another agent started,
+  with its own dispatcher, so `Attach` should use the target to find the
+  right caller and context.
 
 The notification payload carries `run_id` and, for a resumed run, `resumes`;
 a run that finished after resuming says

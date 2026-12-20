@@ -56,6 +56,12 @@ type HostDeps struct {
 	// Runner.Delivered(d.Project, d.RunID, d.Path) for each notification, and
 	// one not confirmed before a restart is handed over again by
 	// Runner.Recover. Build Recover's Attachment.Notify with CompletionSink.
+	//
+	// Delivery is at least once: after a restart a notification may be handed
+	// over again (same run id and path), never lost. Deliver is called
+	// synchronously on the run's goroutine or on the goroutine calling
+	// Runner.Recover, so that caller must not hold a lock Deliver needs.
+	// Runner.Delivered may be called on any Runner on the same base directory.
 	Deliver func(Delivery)
 }
 

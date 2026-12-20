@@ -122,9 +122,13 @@ func mkdirIn(dir string, mode fs.FileMode) error {
 // the run that owns it is alive. A missing lock file is not held, and is
 // never created here. Any other failure to check is an error that names the
 // file: it must not be mistaken for a live run.
+//
+// The check takes a shared lock, which fails only against the exclusive lock
+// a live run holds: checks running at the same time, in this process or
+// another, never see each other as a live run.
 func Held(path string) (bool, error) {
 	lock := flock.New(path, flock.SetFlag(os.O_RDONLY))
-	locked, err := lock.TryLock()
+	locked, err := lock.TryRLock()
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return false, nil

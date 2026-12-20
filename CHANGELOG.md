@@ -50,7 +50,12 @@ starts with 0.5.16; earlier versions are not recorded here.
   the caller), waits out `ResumeDelay` after a run's last start, and asks
   the host through `Attach` for each run's sink, context, or a reason to
   abandon it. A host must call `Recover` to get any resume; a host that
-  does nothing gets no resume and no start-up marking.
+  does nothing gets no resume and no start-up marking. `Attach` must give a
+  `Notify` for each run it keeps: a run resumed without one tells nobody,
+  while notifications already owed are kept for a later `Recover`. `Attach`
+  and the sinks are called synchronously, and `Attach` on every `Recover`
+  while a run waits out its delay. `Recover` covers one base directory: a
+  host with several calls it on a Runner for each.
 - Embedding hosts: confirmed delivery. `HostDeps.CompletionTarget` gives the
   target stored with each run; with `HostDeps.Deliver` set too, completion
   notifications go to `Deliver` as a `maestro.Delivery` (project, run id,
@@ -58,6 +63,10 @@ starts with 0.5.16; earlier versions are not recorded here.
   record stays, in state `awaiting_delivery`, until the host confirms each
   task set with `Runner.Delivered(project, runID, path)`. After a restart,
   `Recover` hands over again exactly the unconfirmed notifications.
+  Delivery is at least once: a notification may be handed over again after
+  a restart (same `run_id` and `path`), never lost. `Runner.Delivered` may
+  be called on any Runner of the process on the same base directory, and
+  confirms a run whose process stopped through its record on disk.
   `RunRequest.ConfirmDelivery`, `DispatchRequest.ConfirmDelivery`, and
   `maestro.CompletionSink` give the same to hosts calling the runner
   directly. While a run awaits delivery, `project_rename` and
@@ -91,10 +100,17 @@ starts with 0.5.16; earlier versions are not recorded here.
 - Stand-alone Maestro marks interrupted runs at start-up (`task_status`
   shows `state` `interrupted` with the reason `automatic resume is off;
   call task_run to continue`) and never resumes them itself. A `task_run`
-  whose path covers every task set of an interrupted run replaces it: its
-  record is removed, the project log says `Interrupted run <id> superseded
-  by a new run`, and the new run also reports on the old run's task sets.
-  This also happens in a host that does not call `Recover`.
+  whose path covers every task set of an interrupted run replaces it: the
+  new run reports on the old run's task sets (also when it finds no task
+  left to run, answering `no eligible tasks found; reporting on the
+  interrupted run it replaces`), then the old record is removed and the
+  project log says `Interrupted run <id> superseded by a new run`. A
+  `task_run` that is refused, for example by template validation, leaves
+  the interrupted run as it was. This also happens in a host that does not
+  call `Recover`.
+- A run's second and later rounds work only on the task sets it took at the
+  start. Before, they also picked up waiting tasks of task sets created
+  under its path while it ran.
 - A model call cut off by a restart no longer counts against `max_worker`
   or `max_qa`: when an interrupted run is first noticed (by `Recover` or by
   a superseding `task_run`), the worker, QA, or revision call that was out
@@ -195,7 +211,20 @@ starts with 0.5.16; earlier versions are not recorded here.
   the run record, so it applies to runs started by this version.
 - A task interrupted during the revision that a QA verdict `fail` asked for
   looked finished (work `done`) and was never revised. The revision now
-  runs when the run is resumed or re-run.
+  runs when the run is resumed or re-run; a revision that was saved just
+  before the stop is checked by QA instead of being made again.
+- A task set that had sent a completion notification sent none again for
+  later runs until `taskset_reset`: a re-run after adding tasks, a re-run
+  after a failed pre-flight check, or the `task_run` a give-up notice asks
+  for ended without telling the caller. Every run that does work now tells
+  whoever started it, once per task set. The task set's `callbacked_at`
+  still records the time of the last notification.
+- A `task_run` whose path covered a dispatch in progress (for example a
+  `task_run` of the whole project) also ran the dispatch's task, so it ran
+  twice. It now leaves it to the dispatch.
+- A result file (`results/<uuid>.json`) was rewritten in place, so a crash
+  during the write could leave it truncated. It is now written beside the
+  old one and renamed into place.
 - **BREAKING:** Every tool refuses an argument whose value is not of the
   type its schema declares, and runs nothing: `<name> must be a string`,
   `<name> must be a number`, or `<name> must be true or false`. Before, such

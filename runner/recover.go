@@ -39,8 +39,10 @@ type Attachment struct {
 	// Ctx carries the values the host's dispatcher reads (as the tool call's
 	// context did when the run was started); nil means context.Background().
 	Ctx context.Context
-	// Notify receives the run's completion callbacks; nil means nobody is
-	// told.
+	// Notify receives the run's completion callbacks, synchronously. A run
+	// resumed with nil Notify finishes but tells nobody; notifications already
+	// owed (awaiting confirmation, or a give-up notice) are kept for a later
+	// Recover that gives one.
 	Notify CompletionSink
 	// Abandon, when not empty, stops the run from being resumed: it stays
 	// interrupted with this as its reason, and nobody is told.
@@ -89,6 +91,12 @@ const (
 //
 // A run that had finished but whose completion notifications the host never
 // confirmed (ConfirmDelivery) has them handed over again.
+//
+// Notifications are handed over at least once: a stop after one was handed
+// over but before that was recorded hands it over again (same run id and
+// path). Attach and Notify are called on the goroutine calling Recover (for
+// give-up notices and notifications handed over again), and Attach on every
+// call while a run waits out ResumeDelay, with the run's record locked.
 //
 // Recover is idempotent and returns once every run it resumes has started.
 // It is safe to call on every tick of a host's supervisor and from several
@@ -146,15 +154,37 @@ func (r *Runner) recoverRecord(project, recordPath string, opts RecoverOptions) 
 		_ = startLock.Unlock()
 		return
 	}
-	resend, proceed := r.prepareRecovery(ar, project, opts)
+	next := r.prepareRecovery(ar, project, opts)
 	_ = startLock.Unlock()
 
-	switch {
-	case resend:
+	switch next {
+	case recoverResend:
 		r.resendCompletions(ar, opts)
-	case proceed:
+	case recoverGiveUp:
+		if att := r.attach(ar, opts); att.Abandon == "" {
+			r.giveUp(ar, att, opts)
+		} else {
+			ar.release()
+		}
+	case recoverContinue:
 		r.continueRecovery(ar, opts)
 	}
+}
+
+// What recoverRecord does with a claimed run once prepareRecovery is done.
+const (
+	recoverDone     = iota // released or finished: nothing more
+	recoverResend          // hand over again the notifications awaiting confirmation
+	recoverGiveUp          // given up before its callers were told: tell them
+	recoverContinue        // give up, delay, or resume (continueRecovery)
+)
+
+// attach asks the host about a claimed run (RecoverOptions.Attach).
+func (r *Runner) attach(ar *activeRun, opts RecoverOptions) Attachment {
+	if opts.Attach == nil {
+		return Attachment{}
+	}
+	return opts.Attach(ar.info())
 }
 
 // claimRecord takes the lock of the dead run at recordPath and reads its
@@ -189,16 +219,15 @@ func (r *Runner) claimRecord(recordPath string) *activeRun {
 	}
 	rec.ID = strings.TrimSuffix(filepath.Base(recordPath), global.RunRecordSuffix)
 	ar := &activeRun{runner: r, rec: rec, recordPath: recordPath, lockPath: lockPath, lock: lock}
-	r.runs.Store(rec.ID, ar)
+	heldRuns.Store(recordPath, ar)
 	return ar
 }
 
 // prepareRecovery does the part of settling a claimed run that needs the
 // project's start lock: normalising it, and the decisions that need no host.
-// It returns resend for a finished run whose notifications are to be handed
-// over again, and proceed for a run to be given up, resumed, or left waiting
-// (continueRecovery). Otherwise it has released or finished ar.
-func (r *Runner) prepareRecovery(ar *activeRun, project string, opts RecoverOptions) (resend, proceed bool) {
+// It returns what is left to do (recover*); for recoverDone it has released
+// or finished ar.
+func (r *Runner) prepareRecovery(ar *activeRun, project string, opts RecoverOptions) int {
 	ar.mu.Lock()
 	defer ar.mu.Unlock()
 	rec := &ar.rec
@@ -210,65 +239,85 @@ func (r *Runner) prepareRecovery(ar *activeRun, project string, opts RecoverOpti
 		rec.Project = project
 	}
 
+	runs, err := r.scanRunRecords(project)
+	if err != nil {
+		r.logger.Warnf("Recover: project %s: %v", project, err)
+		ar.unlockLocked()
+		return recoverDone
+	}
+	// Taken over by a run that stopped before it could remove this record.
+	for _, other := range runs {
+		if other.Record.ID != rec.ID && slices.Contains(other.Record.Supersedes, rec.ID) {
+			ar.unlockLocked()
+			r.removeSuperseded(project, ar.recordPath, ar.lockPath, rec.ID)
+			return recoverDone
+		}
+	}
+
 	if len(rec.Outbox) > 0 && (rec.State == global.RunStateAwaitingDelivery || rec.State == global.RunStateGivenUp) {
 		if !opts.Resume {
 			ar.unlockLocked()
-			return false, false
+			return recoverDone
 		}
-		return true, false
+		return recoverResend
 	}
 	if rec.State == global.RunStateGivenUp {
+		if opts.Resume && !notifiedAll(rec) {
+			return recoverGiveUp // stopped before telling all its callers
+		}
 		ar.unlockLocked() // its callers were told; it stays until a task_run covers it
-		return false, false
+		return recoverDone
 	}
 	if len(rec.TaskSets) == 0 {
 		// Stopped before it had picked its tasks: nothing ran and nobody was
 		// told it had started.
 		r.logger.Infof("Recover: run %s of project %s stopped before starting any task; removed", rec.ID, project)
 		ar.finishLocked()
-		return false, false
+		return recoverDone
 	}
 
-	runs, err := r.scanRunRecords(project)
-	if err != nil {
-		r.logger.Warnf("Recover: project %s: %v", project, err)
-		ar.unlockLocked()
-		return false, false
-	}
 	if liveRunIn(runs, rec.ID) {
 		ar.unlockLocked() // settled once the running run has ended
-		return false, false
+		return recoverDone
 	}
 	if !r.anyTaskSetExists(project, rec.TaskSets) {
 		r.logger.Infof("Recover: run %s of project %s removed: its task sets no longer exist", rec.ID, project)
 		r.logToProject(project, fmt.Sprintf("Interrupted run %s removed: its task sets no longer exist", shortRunID(rec.ID)))
 		ar.finishLocked()
-		return false, false
+		return recoverDone
 	}
 
-	if rec.InterruptedAt == nil {
-		r.normaliseInterrupted(project, rec, ar.write)
+	if rec.InterruptedAt == nil && !r.normaliseInterrupted(project, rec, ar.write) {
+		ar.unlockLocked()
+		return recoverDone
 	}
 	if !opts.Resume {
 		r.setNotResumedLocked(ar, reasonResumeOff, 0)
 		ar.unlockLocked()
-		return false, false
+		return recoverDone
 	}
 	if proj, err := r.projects.Get(project); err == nil && proj.Status == global.ProjectStatusCancelled {
 		r.setNotResumedLocked(ar, reasonCancelled, opts.MaxResumes)
 		ar.unlockLocked()
-		return false, false
+		return recoverDone
 	}
-	return false, true
+	return recoverContinue
+}
+
+// notifiedAll reports whether the run has reported on every task set it owes.
+func notifiedAll(rec *RunRecord) bool {
+	for _, path := range rec.TaskSets {
+		if !slices.Contains(rec.Notified, path) {
+			return false
+		}
+	}
+	return true
 }
 
 // continueRecovery gives up, delays, or resumes a claimed interrupted run.
 func (r *Runner) continueRecovery(ar *activeRun, opts RecoverOptions) {
 	info := ar.info()
-	var att Attachment
-	if opts.Attach != nil {
-		att = opts.Attach(info)
-	}
+	att := r.attach(ar, opts)
 
 	if att.Abandon != "" {
 		ar.mu.Lock()
@@ -299,23 +348,30 @@ func (r *Runner) continueRecovery(ar *activeRun, opts RecoverOptions) {
 // giveUp ends an interrupted run that reached its resume limit: it stays on
 // disk, interrupted, and each task set it owes a callback gets one with event
 // "interrupted".
+//
+// A run given up before it had told all its callers (no sink yet, or the
+// process stopped) is given up again by the next Recover, which tells the
+// rest.
 func (r *Runner) giveUp(ar *activeRun, att Attachment, opts RecoverOptions) {
-	info := ar.info()
-	reason := fmt.Sprintf("gave up after %d interrupted resumes", info.Resumes)
-	ar.update(func(rec *RunRecord) {
-		rec.State = global.RunStateGivenUp
-		rec.Reason = reason
-		rec.MaxResumes = opts.MaxResumes
-		rec.NextResumeAt = nil
-	})
 	rec := ar.record()
-	left := 0
-	if _, eligible, err := r.pendingTasks(rec); err == nil {
-		left = len(eligible)
+	reason := rec.Reason
+	if rec.State != global.RunStateGivenUp {
+		reason = fmt.Sprintf("gave up after %d interrupted resumes", rec.Resumes)
+		ar.update(func(rec *RunRecord) {
+			rec.State = global.RunStateGivenUp
+			rec.Reason = reason
+			rec.MaxResumes = opts.MaxResumes
+			rec.NextResumeAt = nil
+		})
+		rec = ar.record()
+		left := 0
+		if _, eligible, err := r.pendingTasks(rec); err == nil {
+			left = len(eligible)
+		}
+		r.logger.Warnf("Recover: run %s of project %s given up: %s", rec.ID, rec.Project, reason)
+		r.logToProject(rec.Project, fmt.Sprintf("%s %s not resumed: %s. %d task(s) are still waiting; call task_run to continue.",
+			kindWord(rec.Kind), shortRunID(rec.ID), reason, left))
 	}
-	r.logger.Warnf("Recover: run %s of project %s given up: %s", rec.ID, rec.Project, reason)
-	r.logToProject(rec.Project, fmt.Sprintf("%s %s not resumed: %s. %d task(s) are still waiting; call task_run to continue.",
-		kindWord(rec.Kind), shortRunID(rec.ID), reason, left))
 	r.deliverCompletions(rec.Project, ar, rec.TaskSets, att.Notify, completionNotice{
 		event:   callbackEventInterrupted,
 		code:    callbackErrorInterrupted,
@@ -329,10 +385,26 @@ func (r *Runner) giveUp(ar *activeRun, att Attachment, opts RecoverOptions) {
 // running" and "this one is" are one step, as in startRun.
 func (r *Runner) resume(ar *activeRun, att Attachment, opts RecoverOptions) {
 	rec := ar.record()
+	isRun := rec.Kind == global.RunKindRun
+	// A run marks its project running in this runner before it looks on
+	// disk, as Runner.Run does; if a Run of this runner got there first, the
+	// resume waits for the next Recover.
+	if isRun {
+		if _, running := r.runningProjects.LoadOrStore(rec.Project, true); running {
+			ar.release()
+			return
+		}
+	}
+	abort := func() {
+		if isRun {
+			r.runningProjects.Delete(rec.Project)
+		}
+		ar.release()
+	}
 	startLock, err := runlock.LockStart(filepath.Dir(r.runsDir(rec.Project)), r.config.DirMode(), r.config.FileMode())
 	if err != nil {
 		r.logger.Warnf("Recover: project %s: %v", rec.Project, err)
-		ar.release()
+		abort()
 		return
 	}
 	runs, err := r.scanRunRecords(rec.Project)
@@ -341,17 +413,19 @@ func (r *Runner) resume(ar *activeRun, att Attachment, opts RecoverOptions) {
 			r.logger.Warnf("Recover: project %s: %v", rec.Project, err)
 		}
 		_ = startLock.Unlock()
-		ar.release()
+		abort()
 		return
 	}
 	taskSetList, eligible, err := r.pendingTasks(rec)
 	if err != nil {
 		r.logger.Warnf("Recover: run %s of project %s: %v", rec.ID, rec.Project, err)
 		_ = startLock.Unlock()
-		ar.release()
+		abort()
 		return
 	}
-	ar.update(func(rec *RunRecord) {
+	// The resume is counted on disk before anything runs: a run whose resumes
+	// cannot be counted could be resumed for ever.
+	if err := ar.tryUpdate(func(rec *RunRecord) {
 		rec.Resumes++
 		rec.LastStartedAt = time.Now()
 		rec.State = global.RunStateRunning
@@ -359,7 +433,12 @@ func (r *Runner) resume(ar *activeRun, att Attachment, opts RecoverOptions) {
 		rec.InterruptedAt = nil
 		rec.NextResumeAt = nil
 		rec.MaxResumes = opts.MaxResumes
-	})
+	}); err != nil {
+		r.logger.Errorf("Recover: run %s of project %s not resumed: cannot record the resume: %v", rec.ID, rec.Project, err)
+		_ = startLock.Unlock()
+		abort()
+		return
+	}
 	_ = startLock.Unlock()
 	rec = ar.record()
 
@@ -400,7 +479,6 @@ func (r *Runner) resume(ar *activeRun, att Attachment, opts RecoverOptions) {
 		notify:        att.Notify,
 		callbackSets:  rec.TaskSets,
 	}
-	r.runningProjects.Store(rec.Project, true)
 	r.activeRuns.Add(1)
 	go func() {
 		defer r.activeRuns.Done()
@@ -414,22 +492,21 @@ func (r *Runner) resume(ar *activeRun, att Attachment, opts RecoverOptions) {
 // the host did not confirm before the process stopped. The run then waits for
 // the confirmations again.
 func (r *Runner) resendCompletions(ar *activeRun, opts RecoverOptions) {
-	var att Attachment
-	if opts.Attach != nil {
-		att = opts.Attach(ar.info())
-	}
+	att := r.attach(ar, opts)
 	rec := ar.record()
-	if att.Abandon != "" || att.Notify == nil {
-		why := att.Abandon
-		if why == "" {
-			why = "nobody to tell"
-		}
-		r.logger.Warnf("Recover: run %s of project %s: completion notices not handed over again: %s", rec.ID, rec.Project, why)
+	if att.Abandon != "" {
+		r.logger.Warnf("Recover: run %s of project %s: completion notices not handed over again: %s", rec.ID, rec.Project, att.Abandon)
 		ar.mu.Lock()
 		ar.rec.Outbox = nil
 		ar.ended = true
 		ar.closeLocked()
 		ar.mu.Unlock()
+		return
+	}
+	if att.Notify == nil {
+		// Still owed: kept for a Recover that can hand them over.
+		r.logger.Infof("Recover: run %s of project %s: no sink for its completion notices yet; kept", rec.ID, rec.Project)
+		ar.release()
 		return
 	}
 	paths := make([]string, 0, len(rec.Outbox))
@@ -460,15 +537,20 @@ func (r *Runner) resendCompletions(ar *activeRun, opts RecoverOptions) {
 // changed, so a stop in the middle can lose a refund but never repeat one.
 // The caller holds the project's start lock and has checked that no run is
 // running.
-func (r *Runner) normaliseInterrupted(project string, rec *RunRecord, save func() error) {
+//
+// It returns false, with rec as it was, if the record cannot be saved: the run
+// must then be left alone, as nothing is given back without it.
+func (r *Runner) normaliseInterrupted(project string, rec *RunRecord, save func() error) bool {
+	before := *rec
 	now := time.Now()
 	rec.InterruptedAt = &now
 	if rec.State == global.RunStateRunning {
 		rec.State = global.RunStateInterrupted
 	}
 	if err := save(); err != nil {
-		r.logger.Warnf("Recover: run %s: %v", rec.ID, err)
-		return
+		r.logger.Errorf("Recover: run %s of project %s left as it is: %v", rec.ID, project, err)
+		*rec = before
+		return false
 	}
 	where := ""
 	if rec.Path != "" {
@@ -491,6 +573,7 @@ func (r *Runner) normaliseInterrupted(project string, rec *RunRecord, save func(
 	if err := save(); err != nil {
 		r.logger.Warnf("Recover: run %s: %v", rec.ID, err)
 	}
+	return true
 }
 
 // refundInterrupted gives back the interrupted model call of one task, if it
@@ -551,12 +634,13 @@ func (r *Runner) savedWorkerInvocations(project, taskUUID string) int {
 // settleInterrupted is startRun's part in recovery, for a new run (newRec)
 // starting in a project; the caller holds the start lock and has checked that
 // no run is running. Every interrupted run is normalised, so the new run finds
-// its tasks ready to run again. Each one the new run covers is superseded:
-// its record is removed, and its task sets are returned so the new run
-// reports on them. A finished run whose notifications await the host's
-// confirmation is left alone.
-func (r *Runner) settleInterrupted(newRec RunRecord, runs []scannedRun) []string {
-	var inherited []string
+// its tasks ready to run again. Those the new run covers are returned; the
+// new run takes them over (their task sets, then their records) only once it
+// is committed, so a run refused or stopped before that leaves them as they
+// were. A finished run whose notifications await the host's confirmation is
+// left alone.
+func (r *Runner) settleInterrupted(newRec RunRecord, runs []scannedRun) []RunRecord {
+	var covered []RunRecord
 	for _, s := range runs {
 		if s.Live || len(s.Record.Outbox) > 0 {
 			continue
@@ -564,27 +648,31 @@ func (r *Runner) settleInterrupted(newRec RunRecord, runs []scannedRun) []string
 		rec := s.Record
 		recordPath := filepath.Join(r.runsDir(newRec.Project), rec.ID+global.RunRecordSuffix)
 		if rec.InterruptedAt == nil && rec.State != global.RunStateGivenUp {
-			r.normaliseInterrupted(newRec.Project, &rec, func() error {
+			if !r.normaliseInterrupted(newRec.Project, &rec, func() error {
 				return saveRecordFile(recordPath, &rec, r.config.FileMode())
-			})
+			}) {
+				continue
+			}
 		}
-		if !coversRecord(newRec, rec) {
-			continue
+		if coversRecord(newRec, rec) {
+			covered = append(covered, rec)
 		}
-		if err := os.Remove(recordPath); err != nil && !os.IsNotExist(err) {
-			r.logger.Warnf("Run %s: failed to remove superseded run record: %v", rec.ID, err)
-			continue
-		}
-		_ = os.Remove(runlock.LockPath(recordPath))
-		r.logger.Infof("Run %s of project %s superseded by a new run", rec.ID, newRec.Project)
-		r.logToProject(newRec.Project, fmt.Sprintf("Interrupted run %s superseded by a new run", shortRunID(rec.ID)))
+	}
+	return covered
+}
+
+// inheritedSets returns the task sets the interrupted runs in covered owed a
+// completion, for the run replacing them to report on.
+func inheritedSets(covered []RunRecord) []string {
+	var sets []string
+	for _, rec := range covered {
 		for _, path := range rec.TaskSets {
-			if !slices.Contains(inherited, path) {
-				inherited = append(inherited, path)
+			if !slices.Contains(sets, path) {
+				sets = append(sets, path)
 			}
 		}
 	}
-	return inherited
+	return sets
 }
 
 // coversRecord reports whether a new run (newRec) covers the interrupted run

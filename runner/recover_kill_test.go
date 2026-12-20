@@ -40,6 +40,7 @@ const (
 	killSink      = "sink"      // after the last task, while the callback is handed over
 	killDispatch  = "dispatch"  // in the worker call of a task_dispatch
 	killConfirm   = "confirm"   // two task sets delivered, only one confirmed
+	killOutbox    = "outbox"    // ConfirmDelivery: notification recorded, kept in the sink
 )
 
 // recoverTarget is the target the helper's runs carry.
@@ -85,6 +86,9 @@ func TestRecoverHelperProcess(t *testing.T) {
 	req := &global.RunRequest{Project: recProject, Target: json.RawMessage(recoverTarget)}
 	var notify CompletionSink
 	switch mode {
+	case killOutbox:
+		req.ConfirmDelivery = true
+		notify = func([]byte) { signalNow(); select {} }
 	case killSink:
 		notify = func([]byte) { signalNow(); select {} }
 	case killConfirm:
@@ -432,5 +436,38 @@ func TestRecover_DeliveryAcrossRestart(t *testing.T) {
 		t.Fatalf("record gone before the confirmation")
 	}
 	fresh.Delivered(recProject, rec.ID, "second")
+	wantNoRunFiles(t, fresh)
+}
+
+// TestRecover_KilledWhileHandingOver: a run with ConfirmDelivery killed after
+// recording its notification and while the host held it hands over that same
+// notification once after the restart, and goes once it is confirmed.
+func TestRecover_KilledWhileHandingOver(t *testing.T) {
+	dir := t.TempDir()
+	tr := newRecordRunner(t, dir, &stageDispatcher{}, "")
+	addTask(t, tr, "", false)
+	kill := startKillHelper(t, dir, killOutbox)
+	rec := onlyRecord(t, tr)
+	if len(rec.Outbox) != 1 || rec.Outbox["main"] == nil {
+		t.Fatalf("record before the kill: %+v", rec)
+	}
+	var before CallbackPayload
+	_ = json.Unmarshal(rec.Outbox["main"], &before)
+	kill()
+
+	d := newStageDispatcher("")
+	fresh := newRecordRunner(t, dir, d, "")
+	sink := &sinkRecorder{}
+	var asked []RunInfo
+	fresh.Recover(RecoverOptions{Resume: true, Attach: sink.attach(&asked)})
+	fresh.Wait()
+	got := sink.got()
+	if len(got) != 1 || got[0].RunID != rec.ID || !got[0].CompletedAt.Equal(before.CompletedAt) {
+		t.Fatalf("handed over after the restart: %+v, want the recorded notification once", got)
+	}
+	if n := d.callCount(global.RunStageWorker); n != 0 {
+		t.Errorf("%d worker call(s) after the restart, want 0", n)
+	}
+	fresh.Delivered(recProject, rec.ID, "main")
 	wantNoRunFiles(t, fresh)
 }
