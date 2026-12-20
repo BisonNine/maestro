@@ -150,7 +150,13 @@ type LLMRecoveryConfig struct {
 	TestPrompt string `json:"test_prompt,omitempty"`
 	// TestScheduleSeconds is the schedule for testing availability (e.g., [30, 300, 900, 3600])
 	TestScheduleSeconds []int `json:"test_schedule_seconds,omitempty"`
-	// AbortAfterSeconds is the maximum cumulative time in recovery before aborting the run
+	// AbortAfterSeconds is not a total time limit. Before each wait for a
+	// probe, the runner compares it with the time since recovery mode was
+	// entered or since the last failed probe, whichever is later; a failed
+	// probe restarts that time, so it never fires between probes. It aborts
+	// the run only at the first wait after entering recovery mode, when the
+	// round delay (sequential) or the round's other tasks plus the round
+	// delay (parallel) took longer than this. 0 means 12 hours.
 	AbortAfterSeconds int `json:"abort_after_seconds,omitempty"`
 }
 

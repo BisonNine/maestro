@@ -289,14 +289,14 @@ Two flags are required for headless operation with Gemini:
 | `rate_limit_patterns` | [] | Strings that indicate rate limiting in LLM output |
 | `test_prompt` | "test" | Prompt to send when probing LLM availability |
 | `test_schedule_seconds` | [30] | Escalating wait intervals between probes |
-| `abort_after_seconds` | 43200 (12h) | Maximum recovery wait time before aborting |
+| `abort_after_seconds` | 43200 (12h) | Not a total limit. Ends the run only if the first wait for a probe starts more than this long after recovery mode was entered (see Recovery Mode) |
 
 When an LLM fails (non-zero exit code or infrastructure error) and has recovery configured, the runner enters **recovery mode**:
 1. Pauses task dispatch to the failing LLM
 2. Waits for the scheduled interval (escalating through `test_schedule_seconds`)
 3. Probes the LLM with `test_prompt`
 4. If probe succeeds, resumes normal task processing
-5. If `abort_after_seconds` is exceeded, aborts the run (tasks remain in waiting status for future runs)
+5. If the first wait for a probe starts more than `abort_after_seconds` after recovery mode was entered, aborts the run (tasks remain in waiting status for future runs); later waits never abort, see Recovery Mode
 
 #### Runner Configuration
 
@@ -1231,7 +1231,25 @@ When an LLM fails and has `recovery` configured, the runner enters recovery mode
 3. Probes LLM with `test_prompt`
 4. On success: exits recovery mode, resumes processing
 5. On failure: advances to next schedule interval and waits again
-6. After `abort_after_seconds`: aborts run, tasks remain in waiting status
+6. `abort_after_seconds` can abort the run, leaving its tasks in waiting status, but only in one case (below)
+
+**What `abort_after_seconds` does.** It is not a limit on the total time in
+recovery. Before each wait for a probe, the runner compares it with the time
+since recovery mode was entered or since the last failed probe, whichever is
+later. A failed probe restarts that time and the next check follows at once,
+so the check never fires between probes: while the LLM keeps failing its
+probes, the run keeps probing, at the last interval of
+`test_schedule_seconds`, until a probe succeeds or the run is stopped.
+
+The check can fire only at the first wait after the run enters recovery
+mode, when the time since entering it is already longer than the value. In
+sequential mode that time is about `round_delay_seconds` (the failing task
+ends its round, and the next round starts after the delay); in parallel mode
+it is the time the round's other tasks still took to finish, plus
+`round_delay_seconds`. When it fires, the project log says `Recovery timeout
+reached, aborting run. Uncompleted tasks remain in waiting status.`, the run
+ends, and its caller gets the completion notification. 0 or unset means
+12 hours.
 
 **Why Tasks Remain in Waiting (Not Failed):**
 - Tasks that weren't attempted due to recovery timeout aren't "failed" - they never ran
@@ -1252,7 +1270,9 @@ When an LLM fails and has `recovery` configured, the runner enters recovery mode
 
 This configuration:
 - Probes after 30 seconds, then 5 minutes, 15 minutes, 1 hour
-- Aborts after 12 hours of waiting
+- Then probes every hour until the LLM responds
+- Aborts only if the first probe wait starts more than 12 hours after the
+  failure (see "What `abort_after_seconds` does" above)
 - Detects rate limits via "rate limit" or "429" in LLM output
 
 ### Graceful Shutdown

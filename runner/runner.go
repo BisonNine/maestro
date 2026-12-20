@@ -65,7 +65,7 @@ type Runner struct {
 // Recovery mode is entered when an LLM returns a non-zero exit code or rate limit is detected.
 type recoveryState struct {
 	inRecovery    bool        // whether we're currently in recovery mode
-	enteredAt     time.Time   // when recovery mode was entered
+	enteredAt     time.Time   // when recovery mode was entered, or the last probe failed
 	scheduleIndex int         // current index in test_schedule_seconds
 	llmID         string      // which LLM triggered recovery
 	llmConfig     *config.LLM // LLM config for rate limit patterns
@@ -113,7 +113,7 @@ func (rs *recoveryState) advanceSchedule() {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	rs.scheduleIndex++
-	rs.enteredAt = time.Now() // reset timer for next interval
+	rs.enteredAt = time.Now() // restarts the time shouldAbort measures
 }
 
 // getWaitDuration returns how long to wait before the next probe
@@ -135,7 +135,11 @@ func (rs *recoveryState) getWaitDuration() time.Duration {
 	return time.Duration(schedule[idx]) * time.Second
 }
 
-// shouldAbort returns true if we've exceeded the abort timeout
+// shouldAbort reports whether more than abort_after_seconds (default 12
+// hours) have passed since recovery mode was entered or since the last failed
+// probe (advanceSchedule restarts the time). It is checked before each probe
+// wait, so in practice it fires only at the first wait after entering
+// recovery mode; it is not a limit on the total time in recovery.
 func (rs *recoveryState) shouldAbort() bool {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()

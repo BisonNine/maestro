@@ -120,6 +120,16 @@ starts with 0.5.16; earlier versions are not recorded here.
 
 ### Fixed
 
+- The documentation of the LLM `recovery` setting `abort_after_seconds`
+  described it as the most time a run spends in recovery mode before it is
+  aborted. It is not a total: each failed probe restarts the time it
+  measures, so it never ends a run between probes, and a run whose LLM keeps
+  failing keeps probing until the LLM responds. It aborts the run only at
+  the first probe wait after recovery mode is entered, if that wait starts
+  later than `abort_after_seconds` after the failure: in sequential mode
+  when `round_delay_seconds` is longer, in parallel mode when the round's
+  other tasks plus `round_delay_seconds` take longer. The behaviour is
+  unchanged; the description now says this.
 - A `task_run` covering several task sets applied the first set's limits
   (`max_worker`, `max_qa`, `max_retries`) to every task, and sized the LLM
   call budget from them. Each task now runs under its own task set's limits,
