@@ -32,7 +32,7 @@ func addDeadDispatch(t *testing.T, tr *testRunner, empty bool) *global.Task {
 			t.Fatal(err)
 		}
 	}
-	writeDeadRecord(t, tr, RunRecord{ID: "dead0301-dispatch", Kind: global.RunKindDispatch, Path: deadDispatchPath, TaskSets: []string{deadDispatchPath}})
+	writeDeadRecord(t, tr, RunRecord{ID: "dead0301-dispatch", Kind: global.RunKindDispatch, Path: deadDispatchPath, TaskSets: []string{deadDispatchPath}, CreatedTaskSet: true})
 	return task
 }
 

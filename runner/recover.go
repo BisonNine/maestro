@@ -75,6 +75,39 @@ const (
 	reasonCancelled = "the project is cancelled"
 )
 
+// resumeOffReason is the reason an interrupted run or dispatch is not resumed
+// when resume is off: a dispatch is continued only by a task_run naming its
+// path.
+func resumeOffReason(rec *RunRecord) string {
+	if rec.Kind == global.RunKindDispatch {
+		return "automatic resume is off; " + continueHint(rec)
+	}
+	return reasonResumeOff
+}
+
+// continueHint tells how to continue the interrupted run rec by hand: a
+// dispatch is continued only by a task_run naming its path.
+func continueHint(rec *RunRecord) string {
+	if rec.Kind == global.RunKindDispatch {
+		return fmt.Sprintf("call task_run with path %q to continue", rec.Path)
+	}
+	return "call task_run to continue"
+}
+
+// runBlocking reports whether runs holds a live run that rec must wait for
+// before it is normalised, resumed or given up: for a run, any running run of
+// its project; for a dispatch, only a running run naming its path, the one
+// run that may take it over (takenSets). Other runs leave a dispatch's task
+// set alone (runStart.busySets), so a dispatch is concurrent with them.
+func runBlocking(runs []scannedRun, rec *RunRecord) bool {
+	if rec.Kind != global.RunKindDispatch {
+		return liveRunIn(runs, rec.ID)
+	}
+	return slices.ContainsFunc(runs, func(s scannedRun) bool {
+		return s.Live && s.Record.Kind == global.RunKindRun && s.Record.State == global.RunStateRunning && s.Record.Path == rec.Path
+	})
+}
+
 // Recover looks for runs and dispatches whose process stopped while they were
 // in progress (a run record whose lock nobody holds) in every project, and
 // settles each:
@@ -289,9 +322,17 @@ func (r *Runner) prepareRecovery(ar *activeRun, project string, opts RecoverOpti
 		ar.finishLocked()
 		return recoverDone
 	}
+	if rec.Kind == global.RunKindDispatch && !rec.CreatedTaskSet {
+		// Stopped before it created its task set: RunDispatch had not
+		// returned, so nobody knows of it. A task set at its path is not its
+		// own, and stays.
+		r.logger.Infof("Recover: dispatch %s of project %s stopped before it created its task set; removed", rec.ID, project)
+		ar.finishLocked()
+		return recoverDone
+	}
 	if rec.Kind == global.RunKindDispatch {
 		// Stopped before its task was created: RunDispatch had not returned,
-		// so nobody knows of it. Its empty task set goes too.
+		// so nobody knows of it. Its empty task set, its own, goes too.
 		if ts, err := r.tasks.GetTaskSet(project, rec.Path); err == nil && len(ts.Tasks) == 0 {
 			if err := r.tasks.DeleteTaskSet(project, rec.Path); err != nil {
 				r.logger.Warnf("Recover: dispatch %s of project %s: %v", rec.ID, project, err)
@@ -304,7 +345,7 @@ func (r *Runner) prepareRecovery(ar *activeRun, project string, opts RecoverOpti
 		}
 	}
 
-	if liveRunIn(runs, rec.ID) {
+	if runBlocking(runs, rec) {
 		ar.unlockLocked() // settled once the running run has ended
 		return recoverDone
 	}
@@ -325,7 +366,7 @@ func (r *Runner) prepareRecovery(ar *activeRun, project string, opts RecoverOpti
 		return recoverDone
 	}
 	if !opts.Resume {
-		r.setNotResumedLocked(ar, reasonResumeOff, 0)
+		r.setNotResumedLocked(ar, resumeOffReason(rec), 0)
 		ar.unlockLocked()
 		return recoverDone
 	}
@@ -406,7 +447,7 @@ func (r *Runner) giveUp(ar *activeRun, att Attachment, opts RecoverOptions) {
 		return
 	}
 	runs, err := r.scanRunRecords(rec.Project)
-	if err != nil || liveRunIn(runs, rec.ID) {
+	if err != nil || runBlocking(runs, &rec) {
 		if err != nil {
 			r.logger.Warnf("Recover: project %s: %v", rec.Project, err)
 		}
@@ -427,6 +468,7 @@ func (r *Runner) giveUp(ar *activeRun, att Attachment, opts RecoverOptions) {
 			}
 			r.logger.Infof("Recover: run %s of project %s had finished its tasks; reporting", rec.ID, rec.Project)
 			r.deliverCompletions(rec.Project, ar, rec.TaskSets, att.Notify, completionNotice{})
+			r.settleSupersedes(ar)
 			ar.end()
 			return
 		}
@@ -443,8 +485,8 @@ func (r *Runner) giveUp(ar *activeRun, att Attachment, opts RecoverOptions) {
 			left = len(eligible)
 		}
 		r.logger.Warnf("Recover: run %s of project %s given up: %s", rec.ID, rec.Project, reason)
-		r.logToProject(rec.Project, fmt.Sprintf("%s %s not resumed: %s. %d task(s) are still waiting; call task_run to continue.",
-			kindWord(rec.Kind), shortRunID(rec.ID), reason, left))
+		r.logToProject(rec.Project, fmt.Sprintf("%s %s not resumed: %s. %d task(s) are still waiting; %s.",
+			kindWord(rec.Kind), shortRunID(rec.ID), reason, left, continueHint(&rec)))
 	}
 	_ = startLock.Unlock()
 	r.deliverCompletions(rec.Project, ar, rec.TaskSets, att.Notify, completionNotice{
@@ -475,7 +517,7 @@ func (r *Runner) resume(ar *activeRun, att Attachment, opts RecoverOptions) {
 		return
 	}
 	runs, err := r.scanRunRecords(rec.Project)
-	if err != nil || liveRunIn(runs, rec.ID) {
+	if err != nil || runBlocking(runs, &rec) {
 		if err != nil {
 			r.logger.Warnf("Recover: project %s: %v", rec.Project, err)
 		}
@@ -536,6 +578,7 @@ func (r *Runner) resume(ar *activeRun, att Attachment, opts RecoverOptions) {
 		if err != nil || len(ts.Tasks) != 1 {
 			r.logger.Errorf("Recover: dispatch %s of project %s: task set %s does not hold its one task", rec.ID, rec.Project, rec.Path)
 			r.deliverCompletions(rec.Project, ar, rec.TaskSets, att.Notify, completionNotice{})
+			r.settleSupersedes(ar)
 			ar.end()
 			return
 		}
@@ -595,6 +638,7 @@ func (r *Runner) resendCompletions(ar *activeRun, opts RecoverOptions) {
 	}
 	slices.Sort(paths)
 	r.deliverCompletions(rec.Project, ar, paths, att.Notify, completionNotice{})
+	r.settleSupersedes(ar)
 	ar.end()
 }
 
@@ -615,8 +659,8 @@ func (r *Runner) resendCompletions(ar *activeRun, opts RecoverOptions) {
 // returned but whose result was not yet saved is not in flight any more, and
 // is counted. The record is saved with InterruptedAt set before any task is
 // changed, so a stop in the middle can lose a refund but never repeat one.
-// The caller holds the project's start lock and has checked that no run is
-// running.
+// The caller holds the project's start lock and has checked that no run that
+// may work on its tasks is running (runBlocking).
 //
 // It returns false, with rec as it was, if the record cannot be saved: the run
 // must then be left alone, as nothing is given back without it.

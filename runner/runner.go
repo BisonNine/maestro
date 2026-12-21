@@ -3808,6 +3808,13 @@ func (r *Runner) RunDispatch(ctx context.Context, req *DispatchRequest, notify C
 		run.finish()
 		return nil, fmt.Errorf("failed to create dispatch taskset: %w", err)
 	}
+	// Recorded so that Runner.Recover deletes the set only if it is this
+	// dispatch's own. A stop before this leaves an empty set behind.
+	if err := run.tryUpdate(func(rec *RunRecord) { rec.CreatedTaskSet = true }); err != nil {
+		_ = r.tasks.DeleteTaskSet(req.Project, path)
+		run.finish()
+		return nil, fmt.Errorf("failed to start dispatch: %w", err)
+	}
 
 	// Create the single task
 	work := &global.WorkExecution{
@@ -3857,6 +3864,7 @@ func (r *Runner) runDispatchExecution(ctx context.Context, req *DispatchRequest,
 	defer r.activeRuns.Done()
 	run := activeRunFrom(ctx)
 	defer run.end()
+	defer r.settleSupersedes(run)
 
 	// Load the task (fresh from disk)
 	taskInfo, taskSetPath, err := initialLoadTask(req.Project, task.UUID)

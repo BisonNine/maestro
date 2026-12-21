@@ -120,9 +120,13 @@ starts with 0.5.16; earlier versions are not recorded here.
   dispatch's path (`dispatch/<id>`, shown by `task_status`). Such a
   `task_run` takes the dispatch over and reports to its own caller, since
   the dispatch's caller is gone; this is how a stand-alone interrupted
-  dispatch is continued. A dispatch that stopped before its task was created
-  (its `task_dispatch` call had not returned) is removed, with its empty
-  task set, by `Recover`, and nobody is told.
+  dispatch is continued; stand-alone, its `task_status` reason says
+  `automatic resume is off; call task_run with path "<path>" to continue`.
+  In an embedding host an interrupted dispatch is resumed while other runs
+  of its project are in progress. A dispatch that stopped before its task
+  was created (its `task_dispatch` call had not returned) is removed by
+  `Recover`, with its empty task set if it had created it, and nobody is
+  told.
 - A run's second and later rounds work only on the task sets it took at the
   start. Before, they also picked up waiting tasks of task sets created
   under its path while it ran. Tasks added while a run runs to a task set

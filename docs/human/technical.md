@@ -1137,8 +1137,10 @@ What happens next depends on the host:
 
 A run is not resumed while another run of the same project is in progress,
 when the project's status is `cancelled` (reason `the project is cancelled`),
-or when the host declines it (the host's reason). A record whose task sets
-were all deleted is removed.
+or when the host declines it (the host's reason). A dispatch waits only for
+a run in progress whose path is the dispatch's own (the one run that may take
+it over); other runs leave its task set alone, so it is resumed while they
+run. A record whose task sets were all deleted is removed.
 
 A `task_run` **takes over** the task sets of an interrupted run that are
 under its path (if it has a type, only from a run of the same type): the
@@ -1154,9 +1156,17 @@ run's id before the old record changes, so if its process stops in between,
 `Recover` finishes the change. An old record that cannot be changed at once
 (another process is looking at it) is changed when the new run ends; so is
 one the new run could not take over when it started because a `Recover` was
-looking at it, for the task sets the new run did work in. A `task_run` that
+looking at it, for the task sets the new run did work in. For such a record
+the new run waits, as it ends, up to 30 seconds for that `Recover` to let it
+go (it lets go as soon as the host has answered `Attach`, since a run is
+running); after that the record is left as it is. A `task_run` that
 is refused (for example by template validation) leaves the interrupted run
 as it was.
+
+A run whose notifications await the host's confirmation is never taken
+over, since those notifications are its own. If new tasks are added to its
+task sets and another run does them, the interrupted run, once resumed,
+reports on those task sets again, to its own caller.
 
 A dispatch belongs to whoever dispatched it. A `task_run` never takes over
 an interrupted dispatch and never runs its task, whatever its path, unless
@@ -1164,11 +1174,14 @@ the `task_run` names exactly the dispatch's path (`dispatch/<id>`, the
 `path` `task_status` shows for it). That is how a stand-alone interrupted
 dispatch is continued. The completion then goes to the caller of that
 `task_run`, not to the dispatch's caller: the process that dispatched it,
-and whatever it was to tell, are gone. An embedding host resumes or gives up
-an interrupted dispatch with its own caller, unless a `task_run` names its
-path first. A dispatch that stopped before its task was created (the
-`task_dispatch` call had not returned, so nobody knows of it) is removed by
-`Recover`, with its empty task set, and nobody is told.
+and whatever it was to tell, are gone. Stand-alone, its `task_status` reason
+says so: `automatic resume is off; call task_run with path "<path>" to
+continue`. An embedding host resumes or gives up an interrupted dispatch
+with its own caller, unless a `task_run` names its path first. A dispatch
+that stopped before its task was created (the `task_dispatch` call had not
+returned, so nobody knows of it) is removed by `Recover`, and nobody is
+told; so is the task set, if the dispatch had created it (a task set that
+was already at the path stays).
 
 An interrupted run stays listed in `task_status` until it is resumed, given
 up and taken over, or taken over. Stand-alone, call `task_run` for the

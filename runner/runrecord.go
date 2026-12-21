@@ -65,6 +65,9 @@ type RunRecord struct {
 	// record, which is removed once it owes nothing (by this run, or by
 	// Runner.Recover if this run stopped first).
 	Supersedes []string `json:"supersedes,omitempty"`
+	// CreatedTaskSet: the dispatch has created its task set (a dispatch
+	// whose record lacks it stopped before, and never started).
+	CreatedTaskSet bool `json:"created_task_set,omitempty"`
 }
 
 // heldRuns holds every activeRun whose lock is held in this process, by
@@ -284,6 +287,21 @@ func (r *Runner) giveSetsOnDisk(project, recordPath, lockPath, id string, sets [
 	}
 }
 
+// settleSupersedes settles, as a record ends, the interrupted runs it took
+// task sets over from (Supersedes) that were not settled yet: once its record
+// is gone nothing would say so. Every path that ends a record calls it, or
+// takeOverAtEnd.
+func (r *Runner) settleSupersedes(ar *activeRun) {
+	if ar == nil {
+		return
+	}
+	r.takeOver(ar, ar.record().Supersedes)
+}
+
+// heldTakeOverWait bounds how long takeOverAtEnd waits for an interrupted
+// run's record that a Runner.Recover holds.
+const heldTakeOverWait = 30 * time.Second
+
 // takeOverAtEnd settles, as the run ends, the interrupted runs whose task
 // sets it took over or worked in: those it took over that takeOver could not
 // settle when it started, and those it could not take over then because a
@@ -292,18 +310,29 @@ func (r *Runner) giveSetsOnDisk(project, recordPath, lockPath, id string, sets [
 // record is gone nothing would say so, and they must not report those sets
 // again. Each is named in Supersedes first, so a stop in between leaves it
 // to Runner.Recover.
+//
+// A record a Recover still holds (live, but not running and owing no
+// notification: the host is being asked about it) is waited for, up to
+// heldTakeOverWait, without the start lock. The wait ends: while this run's
+// record is there and running, every path of that Recover sees a run running
+// and releases the record (runBlocking), and Recover takes the start lock
+// only for short steps.
 func (r *Runner) takeOverAtEnd(ar *activeRun) {
 	rec := ar.record()
 	ids := slices.Clone(rec.Supersedes)
+	var held []string
 	if runs, err := r.scanRunRecords(rec.Project); err == nil {
 		for _, s := range runs {
 			other := s.Record
-			if s.Live || other.ID == rec.ID || other.Kind != global.RunKindRun || len(other.Outbox) > 0 ||
-				slices.Contains(ids, other.ID) || (rec.Type != "" && rec.Type != other.Type) {
+			if (s.Live && other.State == global.RunStateRunning) || other.ID == rec.ID || other.Kind != global.RunKindRun ||
+				len(other.Outbox) > 0 || slices.Contains(ids, other.ID) || (rec.Type != "" && rec.Type != other.Type) {
 				continue
 			}
 			if slices.ContainsFunc(other.TaskSets, func(p string) bool { return slices.Contains(rec.TaskSets, p) }) {
 				ids = append(ids, other.ID)
+				if s.Live {
+					held = append(held, other.ID)
+				}
 			}
 		}
 	}
@@ -313,7 +342,44 @@ func (r *Runner) takeOverAtEnd(ar *activeRun) {
 			return
 		}
 	}
+	for _, id := range held {
+		r.takeOverHeld(rec, id)
+	}
 	r.takeOver(ar, ids)
+}
+
+// takeOverHeld waits for the lock of interrupted run id, held by a Recover,
+// then takes the task sets of rec out of its record (giveSetsOnDisk).
+func (r *Runner) takeOverHeld(rec RunRecord, id string) {
+	dir := r.runsDir(rec.Project)
+	recordPath := filepath.Join(dir, id+global.RunRecordSuffix)
+	lockPath := runlock.LockPath(recordPath)
+	var lock *flock.Flock
+	for deadline := time.Now().Add(heldTakeOverWait); ; {
+		var err error
+		if lock, err = runlock.TryTake(lockPath, r.config.FileMode()); err != nil {
+			r.logger.Warnf("Supersede: run %s of project %s: %v", id, rec.Project, err)
+			return
+		}
+		if lock != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			r.logger.Warnf("Supersede: run %s of project %s left: its record stayed locked", id, rec.Project)
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	defer func() { _ = lock.Unlock() }()
+	startLock, err := runlock.LockStart(filepath.Dir(dir), r.config.DirMode(), r.config.FileMode())
+	if err != nil {
+		r.logger.Warnf("Supersede: project %s: %v", rec.Project, err)
+		return
+	}
+	defer func() { _ = startLock.Unlock() }()
+	if _, err := os.Stat(recordPath); err == nil {
+		r.giveSetsOnDisk(rec.Project, recordPath, lockPath, id, rec.TaskSets)
+	}
 }
 
 // removeSuperseded removes the record and lock file of an interrupted run
