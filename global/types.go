@@ -283,7 +283,9 @@ type RunRequest struct {
 	ConfirmDelivery bool `json:"-"`
 	// RunID, when set, is the id the run's record gets (and so RunInfo.ID
 	// and CallbackPayload.RunID): a UUID in canonical form, chosen before
-	// the run starts so that a host can bind its Target to it. Empty means
+	// the run starts so that a host can bind its Target to it. It must never
+	// have been used by another run of the project: a late Runner.Delivered
+	// for the old run would confirm the new one's notification. Empty means
 	// Maestro chooses one.
 	RunID string `json:"-"`
 }

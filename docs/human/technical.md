@@ -1392,8 +1392,11 @@ hands the unconfirmed notifications, and only those, to the host again
 unchanged. The host must call `Runner.Delivered` for every notification it
 is handed, a repeat included: a repeat is owed a confirmation of its own.
 `Runner.Delivered` ignores, with a warning in the log, a project that is not
-a valid project name (empty, `.`, `..`, or with `/` or `\`): it never looks
-outside the projects directory.
+a valid project name (letters, digits, `-`, and `_`, starting with a letter
+or digit, at most 64 characters; so never empty, `.`, `..`, or with `/` or
+`\`): it never looks outside the projects directory. `Recover` likewise
+skips directories in the projects directory whose names are not valid
+project names.
 
 Delivery is **at least once**. A notification is recorded as owed before it
 is handed over, and as handed over (or confirmed) only after, so a stop in

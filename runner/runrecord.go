@@ -251,8 +251,12 @@ func (r *Runner) checkNewRunID(dir, id string) error {
 	if parsed, err := uuid.Parse(id); err != nil || parsed.String() != id {
 		return fmt.Errorf("invalid run id %q: must be a UUID in canonical form", id)
 	}
-	if _, err := os.Lstat(filepath.Join(dir, id+global.RunRecordSuffix)); !os.IsNotExist(err) {
+	_, err := os.Lstat(filepath.Join(dir, id+global.RunRecordSuffix))
+	if err == nil {
 		return fmt.Errorf("run id %s is already in use", id)
+	}
+	if !os.IsNotExist(err) {
+		return fmt.Errorf("failed to check run id %s: %w", id, err)
 	}
 	return nil
 }

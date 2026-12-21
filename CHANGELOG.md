@@ -9,7 +9,9 @@ starts with 0.5.16; earlier versions are not recorded here.
 ### Security
 
 - `Runner.Delivered` ignores a project that is not a valid project name
-  (empty, `.`, `..`, or containing `/` or `\`), logging a warning. Before, a
+  (letters, digits, `-`, and `_`, starting with a letter or digit, at most
+  64 characters; so never empty, `.`, `..`, or containing `/` or `\`),
+  logging a warning. Before, a
   name such as `../../other/projects/x` made it read, lock, and change run
   records outside the projects directory. `taskset_delete`, `taskset_reset`,
   and `task_delete` (`Runner.WithTaskSetIdle`, `Runner.WithTaskIdle`) refuse
@@ -21,7 +23,7 @@ starts with 0.5.16; earlier versions are not recorded here.
 
 - `global.RunRequest.RunID` and `runner.DispatchRequest.RunID`: a host that
   calls the runner directly may choose the run's id (a UUID in canonical
-  form not already in use); empty lets Maestro choose. `Runner.ProjectName`
+  form never used before by a run of the project); empty lets Maestro choose. `Runner.ProjectName`
   returns the name of a project's directory, and `projects.ValidateName`
   checks a project name.
 
