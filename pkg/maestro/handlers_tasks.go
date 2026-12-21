@@ -55,6 +55,30 @@ func (p *Provider) handleTaskRun(call *toolspec.ToolCall) (*toolspec.Result, err
 	return createJSONResult(result)
 }
 
+// handleTaskStop handles the task_stop MCP tool
+func (p *Provider) handleTaskStop(call *toolspec.ToolCall) (*toolspec.Result, error) {
+	project := parseString(call.Args, "project", "")
+	path := parseString(call.Args, "path", "")
+	force := parseBool(call.Args, "force", false)
+
+	p.logToolCall(global.ToolTaskStop, map[string]string{"project": project, "path": path, "force": fmt.Sprint(force)})
+
+	for name := range call.Args {
+		if name != "project" && name != "path" && name != "force" {
+			return &toolspec.Result{ForLLM: fmt.Sprintf("unknown argument: %s (task_stop takes project, path, and force)", name), IsError: true}, nil
+		}
+	}
+	if project == "" {
+		return nil, fmt.Errorf("%s", "project is required")
+	}
+
+	result, err := p.runner.Stop(project, path, force)
+	if err != nil {
+		return &toolspec.Result{ForLLM: fmt.Sprintf("failed to stop: %v", err), IsError: true}, nil
+	}
+	return createJSONResult(result)
+}
+
 // handleTaskStatus handles the task_status MCP tool
 func (p *Provider) handleTaskStatus(call *toolspec.ToolCall) (*toolspec.Result, error) {
 	project := parseString(call.Args, "project", "")

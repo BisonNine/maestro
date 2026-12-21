@@ -31,6 +31,24 @@ starts with 0.5.16; earlier versions are not recorded here.
 
 ### Added
 
+- New tool `task_stop` (`project`, optional `path`, optional `force`) stops
+  the `task_run` or `task_dispatch` in progress on a task set, or every one
+  in the project. It returns at once with each run it found, its `state`
+  (`stopping`, `already_stopping`, `finishing`, `stopped`,
+  `already_stopped`, `awaiting_delivery` or `given_up`) and the model calls
+  still out. The run starts no new task, QA review or revision; without
+  `force` the calls out finish and are kept, with `force=true` they are
+  aborted and not counted against `max_worker` or `max_qa`. It then ends
+  with one completion notification per task set, event `stopped`,
+  `error_code` `run_stopped`, `error_message` `stopped by task_stop`.
+  Unfinished tasks stay waiting and a later `task_run` continues them. An
+  interrupted run is marked `stopped` and never resumed; its caller is told
+  once. A run in another Maestro process sees the request (a
+  `runs/<run-id>.stop` file) within about half a second. `task_status`
+  shows runs as `stopping` and `stopped`. Embedding hosts:
+  `Runner.Stop(project, path, force)` does the same, from any Runner on the
+  base directory.
+
 - `taskset_create` and `taskset_update` now declare their `max_worker` and
   `max_qa` parameters (the most worker and QA LLM calls per task, 1 to 5,
   default 2). Both tools already accepted them, but they were missing from
@@ -122,8 +140,8 @@ starts with 0.5.16; earlier versions are not recorded here.
   another task set of the project does not block them. An interrupted run
   does not either: a reset or deletion takes the set out of it, so it no
   longer works in or reports on that set. Migration: wait for the run to end
-  (its completion notification, or `task_status`), then try again; a run
-  cannot be cancelled.
+  (its completion notification, or `task_status`), then try again, or stop
+  it with `task_stop`.
 
 - `task_run` now also answers `a run is already in progress for project:
   <name>` when another Maestro process sharing the same base directory is
@@ -198,6 +216,11 @@ starts with 0.5.16; earlier versions are not recorded here.
 
 ### Fixed
 
+- A `command`-mode LLM call ignored its caller's cancellation and ran on to
+  its timeout. It now kills the process group as a timeout does and fails
+  with `command cancelled: context canceled`: for `llm_dispatch` when its
+  client cancels the request, and for a run's calls when `task_stop` is
+  called with `force=true`.
 - The documentation of the LLM `recovery` setting `abort_after_seconds`
   described it as the most time a run spends in recovery mode before it is
   aborted. It is not a total: each failed probe restarts the time it

@@ -204,6 +204,8 @@ func (r *Runner) recoverRecord(project, recordPath string, opts RecoverOptions) 
 		}
 	case recoverContinue:
 		r.continueRecovery(ar, opts)
+	case recoverStopped:
+		r.reportStopped(ar, opts)
 	}
 }
 
@@ -213,6 +215,7 @@ const (
 	recoverResend          // hand over again the notifications awaiting confirmation
 	recoverGiveUp          // given up before its callers were told: tell them
 	recoverContinue        // give up, delay, or resume (continueRecovery)
+	recoverStopped         // stopped by task_stop: tell its callers (reportStopped)
 )
 
 // attach asks the host about a claimed run (RecoverOptions.Attach).
@@ -303,6 +306,18 @@ func (r *Runner) prepareRecovery(ar *activeRun, project string, opts RecoverOpti
 		ar.finishLocked() // every notification was confirmed
 		return recoverDone
 	}
+	// Stopped by task_stop (Runner.Stop), or asked to while it ran or was
+	// being recovered: it is never resumed. Moot for a run that had finished
+	// or was given up.
+	marker := stopMarkerPath(ar.recordPath)
+	_, stopAsked := readStopMarker(marker)
+	if rec.State == global.RunStateAwaitingDelivery || rec.State == global.RunStateGivenUp {
+		if stopAsked {
+			_ = os.Remove(marker)
+		}
+		stopAsked = false
+	}
+	stopAsked = stopAsked || rec.State == global.RunStateStopped
 
 	if len(rec.Outbox) > 0 && (rec.State == global.RunStateAwaitingDelivery || rec.State == global.RunStateGivenUp || len(rec.TaskSets) == 0) {
 		if !opts.Resume {
@@ -348,6 +363,9 @@ func (r *Runner) prepareRecovery(ar *activeRun, project string, opts RecoverOpti
 	if runBlocking(runs, rec) {
 		ar.unlockLocked() // settled once the running run has ended
 		return recoverDone
+	}
+	if stopAsked {
+		return r.prepareStopped(ar, project)
 	}
 	if rec.State == global.RunStateGivenUp {
 		// Stopped before telling all its callers. Not while a run is running:
@@ -705,7 +723,7 @@ func (r *Runner) normaliseInterrupted(project string, rec *RunRecord, save func(
 		}
 		limits := (&taskSetLimits{r: r}).resolve(ts.Limits)
 		for i := range ts.Tasks {
-			r.refundInterrupted(project, &ts.Tasks[i], rec.InFlight[ts.Tasks[i].UUID], limits)
+			r.refundInterrupted(project, &ts.Tasks[i], rec.InFlight[ts.Tasks[i].UUID], limits, "interrupted")
 		}
 	}
 
@@ -718,8 +736,10 @@ func (r *Runner) normaliseInterrupted(project string, rec *RunRecord, save func(
 
 // refundInterrupted gives back the interrupted model call of one task, if it
 // has one (see normaliseInterrupted). inFlight is the stage the run record had
-// it in flight at, if any; limits are its task set's.
-func (r *Runner) refundInterrupted(project string, task *global.Task, inFlight string, limits global.Limits) {
+// it in flight at, if any; limits are its task set's. why says what cut the
+// call off, for the project log: "interrupted" (the process stopped) or
+// "stopped" (a forced task_stop).
+func (r *Runner) refundInterrupted(project string, task *global.Task, inFlight string, limits global.Limits, why string) {
 	if task.QA.Enabled && task.QA.Status == global.ExecutionStatusProcessing {
 		if saved := r.savedQA(project, task.UUID); saved != nil && saved.Invocations == task.QA.Invocations {
 			r.completeSavedQA(project, task, saved, limits)
@@ -760,7 +780,7 @@ func (r *Runner) refundInterrupted(project string, task *global.Task, inFlight s
 		r.logger.Warnf("Recover: task %d: %v", task.ID, err)
 		return
 	}
-	r.logToProject(project, fmt.Sprintf("Task %d: interrupted during %s; the attempt is not counted", task.ID, stage))
+	r.logToProject(project, fmt.Sprintf("Task %d: %s during %s; the attempt is not counted", task.ID, why, stage))
 }
 
 // savedQA returns the QA result saved in the task's result file, or nil.
@@ -994,7 +1014,7 @@ type RunStatusInfo struct {
 	ID            string            `json:"id"`
 	Kind          string            `json:"kind"`
 	Path          string            `json:"path,omitempty"`
-	State         string            `json:"state"` // running, resume_pending or interrupted
+	State         string            `json:"state"` // running, stopping, resume_pending, interrupted or stopped
 	Resumes       int               `json:"resumes"`
 	MaxResumes    int               `json:"max_resumes,omitempty"`
 	InterruptedAt *time.Time        `json:"interrupted_at,omitempty"`
@@ -1017,8 +1037,12 @@ func runStatuses(runs []scannedRun, path string) []RunStatusInfo {
 		switch {
 		case rec.State == global.RunStateAwaitingDelivery:
 			continue
+		case rec.State == global.RunStateRunning && s.Live && rec.Stopping:
+			state = global.RunStateStopping
 		case rec.State == global.RunStateRunning && s.Live:
 			state = global.RunStateRunning
+		case rec.State == global.RunStateStopped:
+			state = global.RunStateStopped
 		case rec.State == global.RunStateResumePending:
 			state = global.RunStateResumePending
 		default:

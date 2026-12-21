@@ -86,7 +86,8 @@ func unparsableCompletion() *toolspec.Result {
 // delimited block for the user and a machine-parseable summary (with per-task
 // retrieval instructions) for the model.
 func notificationResult(cp *runner.CallbackPayload) *toolspec.Result {
-	failed := cp.Event != "completed"
+	stopped := cp.Event == "stopped" // by task_stop: asked for, not a failure
+	failed := cp.Event != "completed" && !stopped
 	interrupted := cp.Event == "interrupted"
 
 	// Explicit done/failed/total counts so a partial-failure run is unmistakable
@@ -113,6 +114,8 @@ func notificationResult(cp *runner.CallbackPayload) *toolspec.Result {
 	var u strings.Builder
 	u.WriteString("━━━ TASK NOTIFICATION ━━━\n")
 	switch {
+	case stopped:
+		fmt.Fprintf(&u, "Maestro taskset '%s' (project '%s') was stopped by task_stop: %s. Unfinished tasks are waiting.\n", cp.Path, cp.Project, counts)
 	case interrupted:
 		fmt.Fprintf(&u, "Maestro taskset '%s' (project '%s') was interrupted by a restart and not resumed: %s. %s.\n", cp.Path, cp.Project, cp.ErrorMessage, counts)
 	case failed:
@@ -126,7 +129,10 @@ func notificationResult(cp *runner.CallbackPayload) *toolspec.Result {
 	u.WriteString("━━━")
 
 	var l strings.Builder
-	if interrupted {
+	if stopped {
+		fmt.Fprintf(&l, "[TASK NOTIFICATION] Maestro taskset '%s' in project '%s' was stopped by task_stop — event: %s (%s). Unfinished tasks are still waiting; call task_run with project=\"%s\" and path=\"%s\" to continue.\n",
+			cp.Path, cp.Project, cp.Event, counts, cp.Project, cp.Path)
+	} else if interrupted {
 		fmt.Fprintf(&l, "[TASK NOTIFICATION] Maestro taskset '%s' in project '%s' was interrupted by a restart and not resumed — event: %s (%s). Reason: %s. Unfinished tasks are still waiting; call task_run with project=\"%s\" and path=\"%s\" to continue.\n",
 			cp.Path, cp.Project, cp.Event, counts, cp.ErrorMessage, cp.Project, cp.Path)
 	} else {

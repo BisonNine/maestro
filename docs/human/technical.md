@@ -548,7 +548,7 @@ The history provides a complete audit trail of every LLM interaction, including 
 | `in_progress` | Currently being worked on |
 | `done` | Successfully completed |
 | `failed` | Completed with errors |
-| `cancelled` | Manually cancelled |
+| `cancelled` | Set by you (`project_create`, `project_update`). Maestro does not resume an interrupted run of a cancelled project; it does not stop a run in progress (use `task_stop`) |
 
 ### Project Tools
 
@@ -661,8 +661,9 @@ exists. A run works on the task sets it took when it started (while it is
 starting, on any under its path); a run on another task set of the project,
 or one whose work is over and that only awaits the host's confirmation of
 its notifications, does not block them. The check and the change are made
-under the project's run start lock, so no run starts in between. There is no
-way to cancel a run: wait for it to end.
+under the project's run start lock, so no run starts in between. To end a
+run early, stop it with `task_stop` (see "Stopping runs"): they stay refused
+while it is stopping, and are allowed once it has stopped.
 
 An interrupted run does not block them either. A reset or deletion of a task
 set takes the set out of the records of the interrupted runs that owed it,
@@ -860,6 +861,7 @@ The `task_update` tool supports updating the following fields:
 | Tool | Purpose |
 |------|---------|
 | `task_run` | Execute eligible tasks in a task set |
+| `task_stop` | Stop a run or dispatch in progress (see "Stopping runs") |
 | `task_status` | Get execution status and task counts |
 | `task_results` | Retrieve completed task results |
 | `task_report` | Generate markdown or JSON report |
@@ -1286,13 +1288,80 @@ that set.
 
 `task_status` lists the project's runs that are not plain completed runs
 under `runs`, each with `id`, `kind`, `path`, `state` (`running`,
-`resume_pending` or `interrupted`), `resumes`, `max_resumes`,
+`stopping`, `resume_pending`, `interrupted` or `stopped`), `resumes`, `max_resumes`,
 `interrupted_at`, `next_resume_at`, `reason` and `in_flight`. The field is
 omitted when there are none.
 
 Interrupted worker subprocesses are not stopped. A `command`-mode LLM's
 process is started in its own process group and is not tied to Maestro's
 lifetime, so after a kill it may run to completion; its output is discarded.
+
+#### Stopping runs
+
+`task_stop` stops what `task_run` and `task_dispatch` started. With `path`
+it stops the run or dispatch working on that task set; without, every run
+and dispatch in the project. It returns at once, listing each run and
+dispatch it found with its `run_id`, `kind`, `path`, `task_sets`, `state`,
+`in_flight` (model calls still out) and a `note`:
+
+| `state` | What it was, and what `task_stop` did |
+|---------|----------------------------------------|
+| `stopping` | Running: asked to stop. It ends once the calls out are back (or aborted) |
+| `already_stopping` | Asked to stop before, and still stopping (a later `force=true` still aborts its calls) |
+| `finishing` | Its work was over: it ends with its normal completion |
+| `stopped` | Interrupted (its process had stopped): marked stopped, never resumed |
+| `already_stopped` | Interrupted and marked stopped before |
+| `awaiting_delivery` | Finished, awaiting the host's confirmation of its notifications: left alone |
+| `given_up` | Interrupted and given up: not running and not resumed; left alone |
+
+With nothing to stop, the result says `Nothing is running in project <name>.`
+(`… on task set <path> in project <name>.`) and nothing changes.
+
+A running run that is asked to stop starts no new task, QA review or
+revision, and leaves a recovery-mode wait at once. Without `force`, the
+model calls it has out return and are processed as usual (a worker's result
+is saved), but what would follow does not start: a task whose worker
+returned does not go on to QA, and a QA verdict `fail` does not start its
+revision. With `force=true`, the calls out are aborted (their context is
+cancelled; a `command`-mode LLM's process group is killed) and given back
+as for an interrupted run: the attempt does not count against `max_worker`
+or `max_qa`, and nothing of it is saved. The project log says
+`Task <n>: stopped during <its worker call | QA | a revision>; the attempt
+is not counted`.
+
+The run then ends as any run does: its report is written, and its caller
+gets one notification per task set it owes, through the same delivery
+(`Deliver` and `Runner.Delivered` included), with event `stopped`,
+`error_code` `run_stopped` and `error_message` `stopped by task_stop`,
+listing every task with its status. Tasks not finished stay `waiting` (or
+`retry`), with their counters as they were, and finished tasks keep their
+results: a later `task_run` continues them (a dispatch's task with the
+dispatch's `path`). A stopped run is not a failure: no task is failed by it,
+and billing and usage records are unchanged. A stop that arrives as the run
+ends (`finishing`) changes nothing: the run sends its normal completion,
+never two.
+
+While it stops, `task_status` shows the run as `stopping`, a second
+`task_run` is still refused, and `taskset_reset`, `taskset_delete` and
+`task_delete` on its task sets are still refused.
+
+A run in another Maestro process sharing the base directory is asked
+through a file beside its record, `<run-id>.stop`, written under the
+project's start lock. The process running it checks for the file every
+half second, so it sees the request within about 0.5 s (in the same process,
+at once). The request outlives the process: a run whose process stops
+before it ends is treated as stopped, not resumed.
+
+An interrupted run or dispatch is marked `stopped`, with the reason
+`stopped by task_stop`, and is never resumed. The calls it had out are given
+back first, as for any interrupted run. Its caller is told once, with event
+`stopped`, by the next `Runner.Recover` that has a sink for it (also with
+`Resume: false`); stand-alone, where nobody can be told, it stays listed as
+`stopped` until a `task_run` takes it over, as for an interrupted run. A run
+that owed nobody a notification is removed at once.
+
+`Runner.Stop(project, path string, force bool) (*runner.StopResult, error)`
+is the same for an embedding host.
 
 #### Delivery confirmation
 
@@ -1339,6 +1408,10 @@ recovery with these, all additive:
   `call.Notify`, and each must be confirmed with `Runner.Delivered`.
   `Delivery` carries `Project`, `RunID`, `Path`, `Target` and `Result` (the
   same `toolspec.Result` that `call.Notify` would get).
+- `Runner.Stop(project, path, force)`: what `task_stop` does (see
+  "Stopping runs"). Any Runner on the same base directory can stop any run
+  there, in this process or another: no routing to the Runner that started
+  it is needed.
 - `maestro.CompletionSink(target, deliver)` builds the sink that turns
   Maestro's notification into a `Delivery`; use it in `Attach`.
 - `Runner.Recover(runner.RecoverOptions{Resume, MaxResumes, ResumeDelay,

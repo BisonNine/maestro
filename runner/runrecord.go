@@ -68,6 +68,9 @@ type RunRecord struct {
 	// CreatedTaskSet: the dispatch has created its task set (a dispatch
 	// whose record lacks it stopped before, and never started).
 	CreatedTaskSet bool `json:"created_task_set,omitempty"`
+	// Stopping: task_stop asked the running run to stop (Runner.Stop); it
+	// starts nothing more and ends once the calls it has out are back.
+	Stopping bool `json:"stopping,omitempty"`
 }
 
 // heldRuns holds every activeRun whose lock is held in this process, by
@@ -108,6 +111,17 @@ type activeRun struct {
 	lock       *flock.Flock
 	ended      bool // the run's work is over: only delivery confirmations are awaited
 	finished   bool // the lock is released; nothing more is written
+
+	// Stopping (task_stop), for a run executing in this process: see
+	// watchStop. stopCh is closed when a stop is asked; cancel aborts the
+	// run's model calls for a forced stop; workOver: a stop asked now changes
+	// nothing (endWork).
+	stopCh    chan struct{}
+	watchDone chan struct{}
+	cancel    context.CancelFunc
+	stopping  bool
+	forced    bool
+	workOver  bool
 }
 
 // runsDir returns the directory holding a project's run records.
@@ -480,6 +494,9 @@ func (ar *activeRun) finishLocked() {
 	if err := os.Remove(ar.lockPath); err != nil && !os.IsNotExist(err) {
 		logger.Warnf("Run %s: failed to remove run lock file: %v", ar.rec.ID, err)
 	}
+	// After the record: a stop request written meanwhile (Runner.Stop) sees
+	// the record gone and removes its own.
+	_ = os.Remove(stopMarkerPath(ar.recordPath))
 	ar.unlockLocked()
 }
 
@@ -500,6 +517,7 @@ func (ar *activeRun) release() {
 
 func (ar *activeRun) unlockLocked() {
 	ar.finished = true
+	ar.closeWatchLocked()
 	heldRuns.CompareAndDelete(ar.recordPath, ar)
 	if err := ar.lock.Unlock(); err != nil {
 		ar.runner.logger.Warnf("Run %s: failed to release run lock: %v", ar.rec.ID, err)
@@ -780,9 +798,16 @@ func activeRunFrom(ctx context.Context) *activeRun {
 
 // dispatchTask makes a task's model call at stage (global.RunStage*), with
 // the task marked in flight in the run record for the duration of the call.
+// A call a forced stop cut off returns errCallAborted and stays in flight:
+// the run gives it back as it ends (giveBackAborted). A call that failed as
+// the stop cancelled it (a killed process exits non-zero) counts as cut off.
 func (r *Runner) dispatchTask(ctx context.Context, taskUUID, stage string, req *llm.DispatchRequest) (*llm.DispatchResult, error) {
 	ar := activeRunFrom(ctx)
 	ar.setInFlight(taskUUID, stage)
-	defer ar.clearInFlight(taskUUID)
-	return r.llm.Dispatch(ctx, req)
+	res, err := r.llm.Dispatch(ctx, req)
+	if callAborted(ctx) && (err != nil || res == nil || res.ExitCode != 0 || res.ProviderReportedError()) {
+		return nil, errCallAborted
+	}
+	ar.clearInFlight(taskUUID)
+	return res, err
 }

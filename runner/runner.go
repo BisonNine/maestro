@@ -998,9 +998,25 @@ func collectEligible(taskSetList *tasks.TaskSetListResult, taskType string) ([]*
 // callbacks. A resumed run whose tasks had all finished before the
 // interruption has no eligible tasks, and only reports.
 func (r *Runner) executeRun(params *runExecutionParams) {
+	// task_stop may stop the run from now on (watchStop); a forced stop
+	// cancels ctx, which aborts the model calls out.
+	ar := activeRunFrom(params.ctx)
+	ctx, cancel := context.WithCancel(params.ctx)
+	defer cancel()
+	params.ctx = ctx
+	ar.watchStop(cancel)
+
 	var notice completionNotice
-	if len(params.eligibleTasks) > 0 {
+	if len(params.eligibleTasks) > 0 && !ar.stopRequested() {
 		notice = r.executeEligible(params)
+	}
+	if ar.endWork() {
+		r.giveBackAborted(params.req.Project, ar)
+		rec := ar.record()
+		r.logToProject(params.req.Project, fmt.Sprintf("Run %s stopped by task_stop: tasks not finished stay waiting; %s.", shortRunID(rec.ID), continueHint(&rec)))
+		if notice.code != callbackErrorPreflight {
+			notice = stopNotice()
+		}
 	}
 
 	// Determine if any taskset requires report generation (has SkipValidation=false)
@@ -1103,8 +1119,12 @@ func (r *Runner) executeEligible(params *runExecutionParams) completionNotice {
 	r.logger.Infof("Run completed for project %s: executed=%d, succeeded=%d, failed=%d, skipped=%d, LLM calls: %d/%d",
 		params.req.Project, params.result.TasksExecuted, params.result.TasksSucceeded, params.result.TasksFailed, params.result.TasksSkipped,
 		budget.used(), budget.maxCalls)
-	completionMsg := fmt.Sprintf("Run completed: executed=%d, succeeded=%d, failed=%d, skipped=%d, LLM calls: %d/%d",
-		params.result.TasksExecuted, params.result.TasksSucceeded, params.result.TasksFailed, params.result.TasksSkipped,
+	ended := "completed"
+	if stopRequested(params.ctx) {
+		ended = "stopped"
+	}
+	completionMsg := fmt.Sprintf("Run %s: executed=%d, succeeded=%d, failed=%d, skipped=%d, LLM calls: %d/%d",
+		ended, params.result.TasksExecuted, params.result.TasksSucceeded, params.result.TasksFailed, params.result.TasksSkipped,
 		budget.used(), budget.maxCalls)
 	if budget.exceeded {
 		completionMsg += " [BUDGET EXCEEDED - some tasks skipped]"
@@ -1165,12 +1185,17 @@ func (r *Runner) runSequential(ctx context.Context, project, path, taskType stri
 
 	// Process tasks in rounds until no more need processing
 	for round := 1; round <= maxRounds; round++ {
+		if stopRequested(ctx) {
+			return
+		}
 		// Apply round delay before second and subsequent rounds
 		if round > 1 && roundDelay > 0 {
 			r.logger.Infof("Round delay: waiting %v before starting round %d", roundDelay, round)
 			r.logToProject(project, fmt.Sprintf("Round delay: waiting %v before round %d", roundDelay, round))
 			select {
 			case <-ctx.Done():
+				return
+			case <-stopChan(ctx):
 				return
 			case <-time.After(roundDelay):
 			}
@@ -1194,10 +1219,8 @@ func (r *Runner) runSequential(ctx context.Context, project, path, taskType stri
 		passComplete := true // assume we'll complete the pass unless a task isn't done
 
 		for _, task := range tasksToProcess {
-			select {
-			case <-ctx.Done():
+			if ctx.Err() != nil || stopRequested(ctx) {
 				return
-			default:
 			}
 
 			// Check if we should abort due to recovery timeout
@@ -1283,12 +1306,17 @@ func (r *Runner) runParallel(ctx context.Context, project, path, taskType string
 
 	// Process tasks in rounds until no more need processing
 	for round := 1; round <= maxRounds; round++ {
+		if stopRequested(ctx) {
+			return
+		}
 		// Apply round delay before second and subsequent rounds
 		if round > 1 && roundDelay > 0 {
 			r.logger.Infof("Round delay: waiting %v before starting round %d", roundDelay, round)
 			r.logToProject(project, fmt.Sprintf("Round delay: waiting %v before round %d", roundDelay, round))
 			select {
 			case <-ctx.Done():
+				return
+			case <-stopChan(ctx):
 				return
 			case <-time.After(roundDelay):
 			}
@@ -1327,11 +1355,9 @@ func (r *Runner) runParallel(ctx context.Context, project, path, taskType string
 		var wg sync.WaitGroup
 
 		for _, task := range tasksToProcess {
-			select {
-			case <-ctx.Done():
+			if ctx.Err() != nil || stopRequested(ctx) {
 				wg.Wait() // Wait for in-flight tasks before returning
 				return
-			default:
 			}
 
 			// Check if budget exceeded before starting task
@@ -1350,6 +1376,9 @@ func (r *Runner) runParallel(ctx context.Context, project, path, taskType string
 			go func(t *global.Task) {
 				defer wg.Done()
 				defer func() { <-sem }()
+				if stopRequested(ctx) {
+					return // stopped while it waited for a slot: it stays waiting
+				}
 
 				// Need to find the task set path for this task
 				taskInfo, taskSetPath, err := r.tasks.GetTask(project, t.UUID)
@@ -1375,7 +1404,7 @@ func (r *Runner) runParallel(ctx context.Context, project, path, taskType string
 				// Check if task failed and we should enter recovery mode
 				// This is checked after task completion to allow other workers to finish
 				updatedTask, _, getErr := r.tasks.GetTask(project, t.UUID)
-				if getErr == nil && updatedTask.Work.Status != global.ExecutionStatusDone {
+				if getErr == nil && updatedTask.Work.Status != global.ExecutionStatusDone && !stopRequested(ctx) {
 					llmID := t.Work.LLMModelID
 					if llmID == "" {
 						llmID = r.config.DefaultLLM()
@@ -1415,6 +1444,9 @@ func (r *Runner) runParallel(ctx context.Context, project, path, taskType string
 // Returns true if recovery succeeded (LLM is available), false if aborted or cancelled.
 func (r *Runner) handleRecovery(ctx context.Context, project string, recovery *recoveryState) bool {
 	for recovery.isInRecovery() {
+		if stopRequested(ctx) {
+			return false
+		}
 		// Check abort timeout
 		if recovery.shouldAbort() {
 			r.logger.Warnf("Project %s: Recovery timeout exceeded, aborting run", project)
@@ -1431,6 +1463,9 @@ func (r *Runner) handleRecovery(ctx context.Context, project string, recovery *r
 		select {
 		case <-ctx.Done():
 			r.logger.Infof("Project %s: Run cancelled during recovery", project)
+			return false
+		case <-stopChan(ctx):
+			r.logger.Infof("Project %s: Run stopped during recovery", project)
 			return false
 		case <-time.After(waitDuration):
 		}
@@ -1494,6 +1529,9 @@ func (r *Runner) executeTaskWithRecovery(ctx context.Context, project, path stri
 
 	// Execute the task
 	r.executeTask(ctx, project, path, task, result, budget, limits)
+	if stopRequested(ctx) {
+		return // a task the stop left unfinished has not failed
+	}
 
 	// Check if the task failed - if so, we may need to enter recovery mode
 	updatedTask, _, err := r.tasks.GetTask(project, task.UUID)
@@ -1540,8 +1578,13 @@ func (r *Runner) executeTask(ctx context.Context, project, path string, task *gl
 
 	// Wait for rate limiter
 	r.logger.Infof("Task %d: Waiting for rate limiter", task.ID)
-	r.rateLimiter.Wait()
+	if _, ok := r.rateLimiter.WaitOrStop(stopChan(ctx)); !ok {
+		return // the run was stopped (task_stop) while it waited
+	}
 	r.logger.Infof("Task %d: Rate limiter passed", task.ID)
+	if stopRequested(ctx) {
+		return // the run was stopped (task_stop): the task stays as it is
+	}
 
 	// Resolve and stamp the billing code before any model call, including the
 	// QA-only path below.
@@ -1614,6 +1657,9 @@ func (r *Runner) executeTask(ctx context.Context, project, path string, task *gl
 	// Load the task's knowledge before any invocation is counted: a task whose
 	// required records cannot be provided fails now, without retry.
 	knowledgeText, err := r.knowledgeSection(ctx, task)
+	if err != nil && callAborted(ctx) {
+		return // cut off by a forced stop: nothing has been counted yet
+	}
 	if err != nil {
 		r.logToProject(project, fmt.Sprintf("Task %d: Failed - %v", task.ID, err))
 		r.logger.Errorf("Task %d: Failed - %v", task.ID, err)
@@ -1694,6 +1740,10 @@ func (r *Runner) executeTask(ctx context.Context, project, path string, task *gl
 	r.logLLMDispatch(task.ID, project, path, llmID, len(fullPrompt))
 	llmStartTime := time.Now()
 	dispatchResult, err := r.dispatchTask(ctx, task.UUID, global.RunStageWorker, dispatchReq)
+	if errors.Is(err, errCallAborted) {
+		r.logToProject(project, fmt.Sprintf("Task %d: worker call aborted by task_stop", task.ID))
+		return // given back as the run ends (giveBackAborted)
+	}
 
 	// Handle infrastructure errors (command couldn't execute at all)
 	if err != nil {
@@ -2662,6 +2712,10 @@ func (r *Runner) executeQAWorkflow(ctx context.Context, project, path string, ta
 	r.logToProject(project, fmt.Sprintf("Task %d: Starting QA workflow", task.ID))
 
 	for task.QA.Invocations < limits.MaxQA {
+		if stopRequested(ctx) {
+			r.leaveForNextRun(project, task)
+			return
+		}
 		// Check budget before QA call
 		if budget != nil && budget.exceeded {
 			r.logger.Warnf("Task %d: LLM budget exceeded, stopping QA workflow", task.ID)
@@ -2671,6 +2725,10 @@ func (r *Runner) executeQAWorkflow(ctx context.Context, project, path string, ta
 
 		// Execute QA
 		err := r.executeQA(ctx, project, path, task, budget, limits)
+		if errors.Is(err, errCallAborted) {
+			r.logToProject(project, fmt.Sprintf("Task %d: QA call aborted by task_stop", task.ID))
+			return // given back as the run ends (giveBackAborted)
+		}
 		if err != nil {
 			// Check if it's a schema validation error that can be retried
 			if sve, ok := IsSchemaValidationError(err); ok {
@@ -2767,11 +2825,22 @@ func (r *Runner) reviseAfterQAFail(ctx context.Context, project, path string, ta
 		return false
 	}
 
+	// A stopped run starts no revision: the task stays waiting with its QA
+	// verdict, and the next run revises it.
+	if stopRequested(ctx) {
+		r.logToProject(project, fmt.Sprintf("Task %d: revision not started: the run was stopped (task_stop); the next task_run revises it", task.ID))
+		return false
+	}
+
 	// Revise work with QA feedback
 	r.logger.Infof("Task %d: QA verdict 'fail', revising work (%d/%d)", task.ID, task.QA.Invocations, limits.MaxQA)
 	r.logToProject(project, fmt.Sprintf("Task %d: QA failed, revising work (%d/%d)", task.ID, task.QA.Invocations, limits.MaxQA))
 
 	if err := r.reviseWork(ctx, project, path, task, budget, limits); err != nil {
+		if errors.Is(err, errCallAborted) {
+			r.logToProject(project, fmt.Sprintf("Task %d: revision call aborted by task_stop", task.ID))
+			return false // given back as the run ends (giveBackAborted)
+		}
 		r.logger.Errorf("Task %d: Work revision failed: %v", task.ID, err)
 		r.logToProject(project, fmt.Sprintf("Task %d: Work revision failed: %v", task.ID, err))
 
@@ -2800,6 +2869,9 @@ func (r *Runner) executeQA(ctx context.Context, project, path string, task *glob
 	// QA checks the answer against the same knowledge the worker had.
 	knowledgeText, err := r.knowledgeSection(ctx, task)
 	if err != nil {
+		if callAborted(ctx) {
+			return errCallAborted // nothing counted yet
+		}
 		return err
 	}
 
@@ -2864,6 +2936,9 @@ func (r *Runner) executeQA(ctx context.Context, project, path string, task *glob
 	r.logLLMDispatch(task.ID, project, path, qaLLMID, len(qaPrompt))
 	qaLLMStartTime := time.Now()
 	dispatchResult, err := r.dispatchTask(ctx, task.UUID, global.RunStageQA, dispatchReq)
+	if errors.Is(err, errCallAborted) {
+		return err
+	}
 	if err != nil {
 		r.recordHistory(project, task.UUID, "system", "error", fmt.Sprintf("QA LLM call failed: %v", err), qaLLMID, task.QA.Invocations)
 		r.logLLMFinish(task.ID, qaLLMID, nil, err.Error())
@@ -3188,6 +3263,9 @@ func (r *Runner) reviseWork(ctx context.Context, project, path string, task *glo
 
 	knowledgeText, err := r.knowledgeSection(ctx, task)
 	if err != nil {
+		if callAborted(ctx) {
+			return errCallAborted // nothing counted yet
+		}
 		return err
 	}
 
@@ -3320,6 +3398,9 @@ func (r *Runner) reviseWork(ctx context.Context, project, path string, task *glo
 	r.logLLMDispatch(task.ID, project, path, llmID, len(fullPrompt))
 	revisionLLMStartTime := time.Now()
 	dispatchResult, err := r.dispatchTask(ctx, task.UUID, global.RunStageRevision, dispatchReq)
+	if errors.Is(err, errCallAborted) {
+		return err
+	}
 	if err != nil {
 		r.recordHistory(project, task.UUID, "system", "error", fmt.Sprintf("Revision LLM call failed: %v", err), llmID, task.Work.Invocations)
 		r.logLLMFinish(task.ID, llmID, nil, err.Error())
@@ -3867,6 +3948,9 @@ func (r *Runner) runDispatchExecution(ctx context.Context, req *DispatchRequest,
 	run := activeRunFrom(ctx)
 	defer run.end()
 	defer r.settleSupersedes(run)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	run.watchStop(cancel)
 
 	// Load the task (fresh from disk)
 	taskInfo, taskSetPath, err := initialLoadTask(req.Project, task.UUID)
@@ -3877,7 +3961,7 @@ func (r *Runner) runDispatchExecution(ctx context.Context, req *DispatchRequest,
 		return
 	}
 
-	if taskInfo.Work.Status == global.ExecutionStatusWaiting || taskInfo.Work.Status == global.ExecutionStatusRetry {
+	if !run.stopRequested() && (taskInfo.Work.Status == global.ExecutionStatusWaiting || taskInfo.Work.Status == global.ExecutionStatusRetry) {
 		// Use default limits for dispatch tasks
 		limits := r.config.Runner().Limits.WithDefaults()
 		budget := r.newRunBudget([]*global.Task{taskInfo}, func(*global.Task) global.Limits { return limits }, 0.10)
@@ -3885,10 +3969,10 @@ func (r *Runner) runDispatchExecution(ctx context.Context, req *DispatchRequest,
 
 		r.executeTask(ctx, req.Project, taskSetPath, taskInfo, localResult, budget, limits)
 
-		// Dispatch is single-shot; any non-terminal state after executeTask
+		// Dispatch is single-shot (unless stopped, below); any non-terminal state after executeTask
 		// (e.g. a buildPrompt failure that left the task in 'waiting' for retry)
 		// must be coerced to 'failed' so the callback and result file are correct.
-		if reloaded, _, getErr := r.tasks.GetTask(req.Project, task.UUID); getErr == nil {
+		if reloaded, _, getErr := r.tasks.GetTask(req.Project, task.UUID); getErr == nil && !run.stopRequested() {
 			if reloaded.Work.Status != global.ExecutionStatusDone && reloaded.Work.Status != global.ExecutionStatusFailed {
 				errorMsg := reloaded.Work.Error
 				if errorMsg == "" {
@@ -3899,5 +3983,14 @@ func (r *Runner) runDispatchExecution(ctx context.Context, req *DispatchRequest,
 		}
 	}
 
-	r.deliverCompletions(req.Project, run, []string{path}, notify, completionNotice{})
+	notice := completionNotice{}
+	if run.endWork() {
+		// Stopped (task_stop): its task stays waiting; a task_run with the
+		// dispatch's path continues it.
+		r.giveBackAborted(req.Project, run)
+		rec := run.record()
+		r.logToProject(req.Project, fmt.Sprintf("Dispatch %s stopped by task_stop: its task stays waiting; %s.", shortRunID(rec.ID), continueHint(&rec)))
+		notice = stopNotice()
+	}
+	r.deliverCompletions(req.Project, run, []string{path}, notify, notice)
 }

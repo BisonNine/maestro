@@ -3336,6 +3336,105 @@ else
     FAIL_COUNT=$((FAIL_COUNT + 1))
 fi
 
+#-------------------------------------------------------------------------------
+# 16.7 task_stop (stand-alone): each call is its own process, so a run in
+# progress is one whose lock another process holds (perl, as above).
+#-------------------------------------------------------------------------------
+print_subsection "16.7 Stopping Runs"
+
+run_test "16.7.1 task_stop with nothing running" \
+    "task_stop" \
+    "{\"project\":\"$RECOVER_PROJECT\"}" \
+    "Nothing is running in project $RECOVER_PROJECT."
+run_test_expect_fail "16.7.2 task_stop refuses an unknown argument" \
+    "task_stop" \
+    "{\"project\":\"$RECOVER_PROJECT\",\"taskset\":\"main\"}" \
+    "unknown argument: taskset"
+run_test_expect_fail "16.7.3 task_stop refuses a force that is not a boolean" \
+    "task_stop" \
+    "{\"project\":\"$RECOVER_PROJECT\",\"force\":\"yes\"}" \
+    "force must be true or false"
+
+# A run in progress, its lock held by another process.
+printf '%s\n' "{\"id\":\"live0002-run\",\"kind\":\"run\",\"project\":\"$RECOVER_PROJECT\",\"task_sets\":[\"main\"],\"state\":\"running\",\"resumes\":0,\"started_at\":\"2026-01-01T00:00:00Z\",\"last_started_at\":\"2026-01-01T00:00:00Z\"}" > "$RECOVER_RUNS/live0002-run.json"
+LOCK_READY="$TEST_ROOT/live0002.ready"
+rm -f "$LOCK_READY"
+perl -MFcntl=:flock -e 'open(my $f, ">", $ARGV[0]) or die; flock($f, LOCK_EX) or die; open(my $r, ">", $ARGV[1]) or die; close($r); sleep 600' \
+    "$RECOVER_RUNS/live0002-run.lock" "$LOCK_READY" &
+LOCK_HOLDER=$!
+for i in $(seq 1 50); do [ -e "$LOCK_READY" ] && break; sleep 0.1; done
+
+run_test "16.7.4 task_stop asks a run in another process to stop" \
+    "task_stop" \
+    "{\"project\":\"$RECOVER_PROJECT\",\"path\":\"main\"}" \
+    '"state":"stopping"'
+echo "  16.7.5 The stop request is recorded beside the run's record"
+if [ -e "$RECOVER_RUNS/live0002-run.stop" ]; then
+    echo "    ${GREEN}PASS${NC}: live0002-run.stop exists"
+    PASS_COUNT=$((PASS_COUNT + 1))
+else
+    echo "    ${RED}FAIL${NC}: no stop request in $RECOVER_RUNS"
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+fi
+run_test "16.7.6 A second task_stop says it is already stopping" \
+    "task_stop" \
+    "{\"project\":\"$RECOVER_PROJECT\"}" \
+    '"state":"already_stopping"'
+run_test_expect_fail "16.7.7 taskset_reset still refused while the run stops" \
+    "taskset_reset" \
+    "{\"project\":\"$RECOVER_PROJECT\",\"path\":\"main\",\"mode\":\"all\"}" \
+    "cannot reset task set: a run or dispatch is in progress on task set: main"
+
+# Its process stops before it saw the request: the run is stopped, not resumed.
+kill "$LOCK_HOLDER" 2>/dev/null
+wait "$LOCK_HOLDER" 2>/dev/null
+rm -f "$LOCK_READY"
+
+run_test "16.7.8 task_status shows the run stopped" \
+    "task_status" \
+    "{\"project\":\"$RECOVER_PROJECT\"}" \
+    '"state":"stopped"'
+run_test "16.7.9 task_stop says it is already stopped" \
+    "task_stop" \
+    "{\"project\":\"$RECOVER_PROJECT\"}" \
+    '"state":"already_stopped"'
+run_test "16.7.10 taskset_reset allowed once the run has stopped" \
+    "taskset_reset" \
+    "{\"project\":\"$RECOVER_PROJECT\",\"path\":\"main\",\"mode\":\"all\"}" \
+    '"tasks_reset":1'
+
+# An interrupted run: task_stop marks it stopped at once.
+printf '%s\n' "{\"id\":\"dead0003-run\",\"kind\":\"run\",\"project\":\"$RECOVER_PROJECT\",\"task_sets\":[\"main\"],\"state\":\"running\",\"resumes\":0,\"started_at\":\"2026-01-01T00:00:00Z\",\"last_started_at\":\"2026-01-01T00:00:00Z\"}" > "$RECOVER_RUNS/dead0003-run.json"
+: > "$RECOVER_RUNS/dead0003-run.lock"
+run_test "16.7.11 task_stop marks an interrupted run stopped" \
+    "task_stop" \
+    "{\"project\":\"$RECOVER_PROJECT\"}" \
+    '"state":"stopped"'
+run_test "16.7.12 The project log says it will not be resumed" \
+    "project_log_get" \
+    "{\"project\":\"$RECOVER_PROJECT\"}" \
+    'Run dead0003 stopped by task_stop while interrupted: it will not be resumed'
+run_test "16.7.13 task_run continues the stopped run's tasks" \
+    "task_run" \
+    "{\"project\":\"$RECOVER_PROJECT\"}" \
+    '"tasks_found":1'
+echo "  16.7.14 The stopped run is gone once task_run has taken it over"
+STOP_STATUS=""
+for i in $(seq 1 60); do
+    STOP_STATUS=$(call_tool "task_status" "{\"project\":\"$RECOVER_PROJECT\"}")
+    if printf '%s\n' "$STOP_STATUS" | grep -q '"done":1' && ! printf '%s\n' "$STOP_STATUS" | grep -q '"runs"'; then
+        break
+    fi
+    sleep 1
+done
+if printf '%s\n' "$STOP_STATUS" | grep -q '"done":1' && ! printf '%s\n' "$STOP_STATUS" | grep -q '"runs"' && [ ! -e "$RECOVER_RUNS/dead0003-run.json" ] && [ ! -e "$RECOVER_RUNS/live0002-run.json" ]; then
+    echo "    ${GREEN}PASS${NC}: task done, no runs listed, records removed"
+    PASS_COUNT=$((PASS_COUNT + 1))
+else
+    echo "    ${RED}FAIL${NC}: status $STOP_STATUS"
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+fi
+
 if [ "$PRESERVE_TEST_DIR" = false ]; then
     cleanup_silent "project_delete" "{\"name\":\"$RECOVER_PROJECT\"}"
 fi

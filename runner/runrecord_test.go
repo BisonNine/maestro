@@ -58,8 +58,9 @@ func (d *stageDispatcher) callCount(stage string) int {
 	return d.calls[stage]
 }
 
-// wait blocks like a call at stage blockAt: signals, then waits for release.
-func (d *stageDispatcher) wait(stage string) {
+// wait blocks like a call at stage blockAt: signals, then waits for release,
+// or for ctx to be cancelled (an aborted call), when it returns ctx's error.
+func (d *stageDispatcher) wait(ctx context.Context, stage string) error {
 	if d.onBlock != nil {
 		d.onBlock()
 	}
@@ -67,7 +68,12 @@ func (d *stageDispatcher) wait(stage string) {
 	case d.reached <- stage:
 	default:
 	}
-	<-d.release
+	select {
+	case <-d.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func stageOf(prompt string) string {
@@ -82,7 +88,7 @@ func stageOf(prompt string) string {
 	return global.RunStageWorker
 }
 
-func (d *stageDispatcher) Dispatch(_ context.Context, req *llm.DispatchRequest) (*llm.DispatchResult, error) {
+func (d *stageDispatcher) Dispatch(ctx context.Context, req *llm.DispatchRequest) (*llm.DispatchResult, error) {
 	stage := stageOf(req.Prompt)
 	if stage != "probe" && d.onCall != nil {
 		d.onCall(stage, req.Prompt)
@@ -98,7 +104,9 @@ func (d *stageDispatcher) Dispatch(_ context.Context, req *llm.DispatchRequest) 
 	block := stage == d.blockAt && d.calls[stage] > d.blockSkip
 	d.mu.Unlock()
 	if block {
-		d.wait(stage)
+		if err := d.wait(ctx, stage); err != nil {
+			return nil, err
+		}
 	}
 
 	fail := &llm.DispatchResult{ExitCode: 1, Stderr: "unavailable"}
@@ -129,7 +137,7 @@ func (d *stageDispatcher) GetLLM(id string) *config.LLM {
 func (d *stageDispatcher) GetExecInfo(string) *llm.LLMExecInfo { return &llm.LLMExecInfo{} }
 func (d *stageDispatcher) TestLLM(string) (bool, error) {
 	if d.blockTest {
-		d.wait("preflight")
+		_ = d.wait(context.Background(), "preflight")
 	}
 	return !d.unavailable, d.testLLMErr
 }

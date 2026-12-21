@@ -5,6 +5,13 @@ import (
 	"go.bison9.com/maestro/global"
 )
 
+// taskStopDescription is the task_stop tool's description.
+const taskStopDescription = "Stop a task_run or task_dispatch that is in progress, when its work is no longer wanted or is taking too long. " +
+	"No new task, QA review, or revision starts. Without force, the model calls already out finish and their results are kept; with force=true they are aborted and not counted. " +
+	"Tasks not finished stay waiting and finished tasks keep their results: call task_run later to continue (with the dispatch's path for a dispatch). " +
+	"Returns at once with each run or dispatch it found and what it did; the run then ends on its own, and its caller gets one completion notification with event \"stopped\". " +
+	"An interrupted run (its process stopped) is marked stopped and is not resumed. Without path, stops every run and dispatch in the project."
+
 func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 	return []toolspec.ToolDefinition{
 		{
@@ -788,6 +795,17 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 			// Runs in the background; the host receives a completion notification
 			// via ToolCall.Notify when every task finishes.
 			Async: true,
+		},
+		{
+			Name:        global.ToolTaskStop,
+			Description: taskStopDescription,
+			Parameters: []toolspec.Parameter{
+				{Name: "project", Type: "string", Description: "Project name", Required: true},
+				{Name: "path", Type: "string", Description: "Task set path: stop only the run or dispatch working on this task set (optional; omit to stop every run and dispatch in the project)", Required: false},
+				{Name: "force", Type: "boolean", Description: "Also abort the model calls already out, instead of letting them return (optional; default false). Aborted calls are not counted against max_worker or max_qa.", Required: false},
+			},
+			Handler: p.handleTaskStop,
+			Hints:   nil,
 		},
 		{
 			Name:        global.ToolTaskStatus,

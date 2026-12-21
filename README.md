@@ -127,13 +127,14 @@ Where active work happens with full project lifecycle support.
 ### Task Tools (10)
 Task management for projects with automated runner support.
 
-**Task Operations (7):**
+**Task Operations (8):**
 - `task_create` - Create a new task within a task set
 - `task_get` - Get a task by UUID or by path and ID
 - `task_list` - List tasks, optionally filtered by path, status, or type
 - `task_update` - Update task metadata, instructions, or prompts
 - `task_delete` - Delete a task by UUID
 - `task_run` - Run eligible tasks for a project
+- `task_stop` - Stop a run or dispatch in progress; its unfinished tasks wait for the next `task_run`
 - `task_status` - Get current status of tasks in a project
 
 **Task Results (3):**
