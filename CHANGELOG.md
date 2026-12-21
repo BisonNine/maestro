@@ -18,8 +18,12 @@ starts with 0.5.16; earlier versions are not recorded here.
   prompts: the worker's response in the QA prompt (`a Maestro worker`), QA's
   response in the revision prompt (`a Maestro QA reviewer`), and knowledge
   records and passages (`a knowledge base`, counted in the knowledge
-  section's byte limit). Before, a worker's output or a file could carry
-  instructions that the next model took as its own. Stored files and the
+  section's byte limit). Each block is preceded, outside it, by Maestro's
+  own line saying what to do with it (review it, address the findings, use
+  it as reference), so the worker still acts on QA's feedback; the revision
+  prompt's `Full QA response:` line is replaced by that line. Before, a
+  worker's output or a file could carry instructions that the next model
+  took as its own. Stored files and the
   data handed to a host are not marked. `start_here` explains the markers to
   the orchestrator.
 
@@ -125,7 +129,14 @@ starts with 0.5.16; earlier versions are not recorded here.
   `report_get` (reading a report), `file_get`, `file_list` and `file_search`
   on project files, `list_get`, `list_get_summary`, `list_item_get`,
   `list_item_search`, `project_log_get`, and `llm_dispatch` are now one
-  untrusted block, with the JSON (or the report text) unchanged inside it.
+  untrusted block holding the JSON (or the report text). Inside it, model
+  control tokens are replaced by `[removed-token]`: in JSON results only
+  `[INST]` and `[/INST]` (any case) can change, as JSON already escapes `<`
+  and `>`; in `task_report`'s text, also `<|…|>` tokens, `<<SYS>>`,
+  `<</SYS>>`, and forged block markers. A file read with `file_get` and
+  written back whole with `file_put` can therefore differ from the
+  original: change files with `file_edit` (the `file_get` and `file_put`
+  descriptions say so).
   In a completion notification, each task's error is now its own block on
   the lines after the task's line, instead of `(error: …)` within it.
   Migration: a client that parses these results or matches their text calls

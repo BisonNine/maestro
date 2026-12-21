@@ -254,7 +254,7 @@ file_get(source="project", project="my-project", path="imported/document.md")
 4. Call `task_run` to execute eligible tasks
 5. Use `task_results` or `task_report` to retrieve outputs
 
-**Important**: The runner is **synchronous** - `task_run` blocks until all eligible tasks complete. For large batches, consider using the `type` or `path` parameters to process tasks in groups.
+**Important**: `task_run` returns at once with the number of tasks queued; the tasks run in the background. Check progress with `task_status` (an embedding host also notifies the caller when the run ends), and stop the run with `task_stop`. For large batches, consider using the `type` or `path` parameters to process tasks in groups.
 
 The runner handles rate limiting, retries, and result aggregation automatically. Activity is logged to both the application log and the project log.
 

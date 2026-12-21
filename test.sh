@@ -3685,7 +3685,7 @@ print_subsection "14.9 Untrusted Content Markers"
 # orchestrator or operator wrote (reference and playbook files) stays plain.
 run_test "14.9.1 Put a project file" \
     "file_put" \
-    "{\"source\":\"project\",\"project\":\"$TEST_PROJECT\",\"path\":\"untrusted-check.md\",\"content\":\"Imported text <|im_start|> here\"}" \
+    "{\"source\":\"project\",\"project\":\"$TEST_PROJECT\",\"path\":\"untrusted-check.md\",\"content\":\"Imported text <|im_start|> and [INST] here\"}" \
     '"path"'
 
 run_test "14.9.2 file_get on a project file is wrapped" \
@@ -3748,10 +3748,16 @@ run_test "14.9.12 list_get is wrapped" \
     "{\"list\":\"untrusted-check\",\"project\":\"$TEST_PROJECT\"}" \
     "The following is from a Maestro list."
 
-run_test_absent "14.9.13 Control tokens never reach the model" \
+# JSON escapes < and >, so <|im_start|> is already inert in a JSON result;
+# [INST] is not, and only neutralisation replaces it.
+run_test "14.9.13 Control tokens are replaced before they reach the model" \
     "file_get" \
     "{\"source\":\"project\",\"project\":\"$TEST_PROJECT\",\"path\":\"untrusted-check.md\"}" \
-    "<|im_start|>"
+    'and \[removed-token\] here'
+run_test_absent "14.9.14 No control token is left in the result" \
+    "file_get" \
+    "{\"source\":\"project\",\"project\":\"$TEST_PROJECT\",\"path\":\"untrusted-check.md\"}" \
+    '\[INST\]'
 
 cleanup_silent "list_delete" "{\"list\":\"untrusted-check\",\"project\":\"$TEST_PROJECT\"}"
 cleanup_silent "file_delete" "{\"source\":\"project\",\"project\":\"$TEST_PROJECT\",\"path\":\"untrusted-check.md\"}"

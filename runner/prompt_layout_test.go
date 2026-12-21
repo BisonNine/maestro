@@ -98,10 +98,10 @@ func TestPrompts_WithoutKnowledge_Layout(t *testing.T) {
 	// The worker's output reaches QA, and QA's response reaches the worker,
 	// as untrusted blocks: each is another model's output, not instructions.
 	qaPrompt := projectContextBlock + "Check the rules.\n\n=== QA TASK PROMPT ===\n\nReview the work.\n\n=== WORK RESULT TO REVIEW ===\n\n" +
-		wantWrapped(global.SourceWorker, "ok")
+		qaReviewDirective + wantWrapped(global.SourceWorker, "ok")
 	revise := projectContextBlock + "Follow the rules.\n\n=== TASK PROMPT ===\n\nDo the work.\n\n" +
-		"=== QA FEEDBACK ===\n\nThe previous attempt was reviewed by QA and received verdict: fail\n\nFull QA response:\n" +
-		wantWrapped(global.SourceQA, `{"verdict":"fail"}`)
+		"=== QA FEEDBACK ===\n\nThe previous attempt was reviewed by QA and received verdict: fail\n\n" +
+		reviseDirective + wantWrapped(global.SourceQA, `{"verdict":"fail"}`)
 	want := []string{worker, qaPrompt, revise, qaPrompt}
 
 	got := d.sent()

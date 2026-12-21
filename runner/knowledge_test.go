@@ -122,7 +122,7 @@ func runOne(t *testing.T, tr *testRunner, work *global.WorkExecution, qa *global
 // wantKnowledgeSection is the section for standardsSource's FCS_COP.1 and
 // query "key sizes": the knowledge base's text is one untrusted block.
 var wantKnowledgeSection = "=== KNOWLEDGE ===\n\n" +
-	"Knowledge base: standards\n\n" +
+	"Knowledge base: standards\n\n" + knowledgeDirective +
 	wantWrapped(global.SourceKnowledge,
 		"--- SFR/FCS_COP.1: Cryptographic operation ---\n"+
 			"Sources: cc-part2.pdf#cop; notes.md\n"+
@@ -345,7 +345,7 @@ func TestKnowledge_EmptyQueryResult(t *testing.T) {
 		t.Fatalf("status = %q (%s), want done", task.Work.Status, task.Work.Error)
 	}
 	want := projectContextBlock +
-		"=== KNOWLEDGE ===\n\nKnowledge base: standards\n\n" + wantWrapped(global.SourceKnowledge, "No passages matched \"nothing here\".") + "\n\n" +
+		"=== KNOWLEDGE ===\n\nKnowledge base: standards\n\n" + knowledgeDirective + wantWrapped(global.SourceKnowledge, "No passages matched \"nothing here\".") + "\n\n" +
 		"=== TASK PROMPT ===\n\nDo the work.\n\n"
 	if got := d.sent(); len(got) != 1 || normIDs(got[0]) != want {
 		t.Errorf("prompt:\ngot  %q\nwant %q", got, want)
@@ -497,7 +497,7 @@ func TestKnowledge_Untrusted(t *testing.T) {
 	if n := strings.Count(out, "<<<UNTRUSTED_CONTENT id="); n != 1 {
 		t.Fatalf("blocks = %d, want 1:\n%s", n, out)
 	}
-	header := "=== KNOWLEDGE ===\n\nKnowledge base: standards\n\n"
+	header := "=== KNOWLEDGE ===\n\nKnowledge base: standards\n\n" + knowledgeDirective
 	block, ok := strings.CutPrefix(out, header)
 	if !ok || !strings.HasSuffix(block, "\n\n") {
 		t.Fatalf("section layout:\n%s", out)

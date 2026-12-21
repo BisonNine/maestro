@@ -71,6 +71,9 @@ type RunRecord struct {
 	// Stopping: task_stop asked the running run to stop (Runner.Stop); it
 	// starts nothing more and ends once the calls it has out are back.
 	Stopping bool `json:"stopping,omitempty"`
+	// WorkOver: the run's work is over and it is reporting (endWork); a stop
+	// asked now changes nothing.
+	WorkOver bool `json:"work_over,omitempty"`
 }
 
 // heldRuns holds every activeRun whose lock is held in this process, by
@@ -539,6 +542,7 @@ func (ar *activeRun) end() {
 		return
 	}
 	ar.ended = true
+	ar.closeWatchLocked()
 	if len(ar.rec.Outbox) > 0 {
 		if ar.rec.State != global.RunStateGivenUp {
 			ar.rec.State = global.RunStateAwaitingDelivery

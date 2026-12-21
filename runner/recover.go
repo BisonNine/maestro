@@ -317,7 +317,9 @@ func (r *Runner) prepareRecovery(ar *activeRun, project string, opts RecoverOpti
 		}
 		stopAsked = false
 	}
-	stopAsked = stopAsked || rec.State == global.RunStateStopped
+	// A run that saw the stop (Stopping), however far it got in ending
+	// before its process stopped, is stopped too.
+	stopAsked = stopAsked || rec.State == global.RunStateStopped || rec.Stopping
 
 	if len(rec.Outbox) > 0 && (rec.State == global.RunStateAwaitingDelivery || rec.State == global.RunStateGivenUp || len(rec.TaskSets) == 0) {
 		if !opts.Resume {

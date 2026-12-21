@@ -231,3 +231,30 @@ func TestUntrusted_PlainResults(t *testing.T) {
 		})
 	}
 }
+
+// TestUntrusted_FileGetNeutralises: inside a JSON result, JSON escaping
+// already makes <|…|> tokens inert, but [INST] and [/INST] (any case) are
+// replaced by [removed-token]: what file_get returns can differ from the
+// stored file, which stays as written.
+func TestUntrusted_FileGetNeutralises(t *testing.T) {
+	f := newUntrustedFixture(t)
+	const stored = "Keep [INST] and [/inst] and <|im_start|>."
+	if _, err := f.p.projects.PutFile(stateProject, "tokens.md", stored, ""); err != nil {
+		t.Fatalf("put file: %v", err)
+	}
+	res, err := f.p.handleFileGet(call(map[string]any{"source": "project", "project": stateProject, "path": "tokens.md"}))
+	if err != nil || res.IsError {
+		t.Fatalf("file_get: %v %+v", err, res)
+	}
+	_, content, ok := untrusted.UnwrapSource(res.ForLLM)
+	if !ok {
+		t.Fatalf("not one block:\n%s", res.ForLLM)
+	}
+	if !strings.Contains(content, `Keep [removed-token] and [removed-token] and \u003c|im_start|\u003e.`) {
+		t.Errorf("content not neutralised as expected:\n%s", content)
+	}
+	data, err := os.ReadFile(filepath.Join(f.p.projects.GetFilesDir(stateProject), "tokens.md"))
+	if err != nil || string(data) != stored {
+		t.Errorf("stored file = %q, %v; want it unchanged", data, err)
+	}
+}

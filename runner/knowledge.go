@@ -63,7 +63,7 @@ func renderKnowledge(ctx context.Context, src knowledge.Source, req *global.Know
 		return "", fmt.Errorf("knowledge bases are not available (%s)", describeKnowledge(req))
 	}
 
-	header := fmt.Sprintf("=== KNOWLEDGE ===\n\nKnowledge base: %s\n\n", req.KB)
+	header := fmt.Sprintf("=== KNOWLEDGE ===\n\nKnowledge base: %s\n\n", req.KB) + knowledgeDirective
 	// fixed is the section's size apart from the block's content: the
 	// heading, the block's notice and markers, and the "\n\n" that closes
 	// the section. The content is the body without its trailing newlines.

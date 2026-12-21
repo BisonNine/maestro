@@ -209,10 +209,19 @@ func (ar *activeRun) endWork() bool {
 		return false
 	}
 	ar.mu.Lock()
+	defer ar.mu.Unlock()
 	stopped := ar.stopping
 	ar.closeWatchLocked()
-	ar.mu.Unlock()
-	_ = os.Remove(stopMarkerPath(ar.recordPath))
+	// Recorded so that another process's task_stop says "finishing". The
+	// stop request (Stopping, and the marker, removed only with the record)
+	// stays: a run that stopped is still stopped if its process dies before
+	// it has finished ending (prepareRecovery).
+	if !ar.finished {
+		ar.rec.WorkOver = true
+		if err := ar.write(); err != nil {
+			ar.runner.logger.Warnf("Run %s: %v", ar.rec.ID, err)
+		}
+	}
 	return stopped
 }
 
@@ -259,6 +268,17 @@ func (r *Runner) giveBackAborted(project string, ar *activeRun) {
 	if len(inFlight) == 0 {
 		return
 	}
+	// The calls are taken out of the record before anything is given back,
+	// as normaliseInterrupted saves InterruptedAt first: a crash in between
+	// loses a refund, but never gives one twice. Without that write, nothing
+	// is given back.
+	if err := ar.tryUpdate(func(rec *RunRecord) { rec.InFlight = nil }); err != nil {
+		r.logger.Errorf("Run %s: aborted calls not given back: %v", ar.record().ID, err)
+		return
+	}
+	if testHookAbortGuarded != nil {
+		testHookAbortGuarded()
+	}
 	for taskUUID, stage := range inFlight {
 		task, path, err := r.tasks.GetTask(project, taskUUID)
 		if err != nil {
@@ -270,8 +290,11 @@ func (r *Runner) giveBackAborted(project string, ar *activeRun) {
 		}
 		r.refundInterrupted(project, task, stage, (&taskSetLimits{r: r}).resolve(limits), "stopped")
 	}
-	ar.update(func(rec *RunRecord) { rec.InFlight = nil })
 }
+
+// testHookAbortGuarded, when set by a test, is called by giveBackAborted
+// between saving the record and giving the calls back.
+var testHookAbortGuarded func()
 
 // StopInfo is a run or dispatch as task_stop found it, and what it did.
 type StopInfo struct {
@@ -335,6 +358,7 @@ func (r *Runner) Stop(project, path string, force bool) (*StopResult, error) {
 			continue
 		}
 		recordPath := filepath.Join(dir, rec.ID+global.RunRecordSuffix)
+		here := false // the run executes in this process: its state is certain
 		info := StopInfo{ID: rec.ID, Kind: rec.Kind, Path: rec.Path, TaskSets: slices.Clone(rec.TaskSets), InFlight: len(rec.InFlight)}
 		if info.TaskSets == nil {
 			info.TaskSets = []string{}
@@ -347,11 +371,11 @@ func (r *Runner) Stop(project, path string, force bool) (*StopResult, error) {
 		case rec.State == global.RunStateStopped:
 			info.State, info.InFlight = global.StopStateAlreadyStopped, 0
 		case s.Live:
-			info.State = r.stopLive(recordPath, force)
+			info.State, here = r.stopLive(rec, recordPath, force)
 		default:
 			info.State, info.InFlight = r.stopDead(project, recordPath, runs), 0
 		}
-		info.Note = stopNote(info, force)
+		info.Note = stopNote(info, force, here)
 		if info.State == global.StopStateStopping || info.State == global.StopStateAlreadyStopping {
 			stopping++
 		}
@@ -382,35 +406,40 @@ func stopCovers(rec RunRecord, path string) bool {
 	return rec.Kind == global.RunKindRun && len(rec.TaskSets) == 0 && strings.HasPrefix(path, rec.Path)
 }
 
-// stopLive asks the live run at recordPath to stop: directly when it executes
-// in this process, and always through its marker, which its process (another
-// one, or a Recover looking at it) sees. The caller holds the start lock.
-func (r *Runner) stopLive(recordPath string, force bool) string {
+// stopLive asks the live run rec, at recordPath, to stop: directly when it
+// executes in this process (here), and always through its marker, which its
+// process (another one, or a Recover looking at it) sees. A run whose record
+// says its work is over is finishing, and is not asked. The caller holds the
+// start lock.
+func (r *Runner) stopLive(rec RunRecord, recordPath string, force bool) (state string, here bool) {
+	if rec.WorkOver {
+		return global.StopStateFinishing, false
+	}
 	marker := stopMarkerPath(recordPath)
 	already, err := writeStopMarker(marker, force, r.config.FileMode())
 	if err != nil {
 		r.logger.Warnf("Stop: %v", err)
 	}
-	state := global.StopStateStopping
+	state = global.StopStateStopping
 	if already {
 		state = global.StopStateAlreadyStopping
 	}
 	if v, ok := heldRuns.Load(recordPath); ok {
 		if st := v.(*activeRun).requestStop(force); st != "" {
-			state = st
+			state, here = st, true
 		}
 	}
 	if state == global.StopStateFinishing {
 		_ = os.Remove(marker) // its work is over: nothing to stop
-		return state
+		return state, here
 	}
 	// A run that ended meanwhile removed its record first: the request is
 	// moot, and its marker would be left behind.
 	if _, err := os.Stat(recordPath); os.IsNotExist(err) {
 		_ = os.Remove(marker)
-		return global.StopStateFinishing
+		return global.StopStateFinishing, here
 	}
-	return state
+	return state, here
 }
 
 // stopDead marks the interrupted run at recordPath stopped, after giving back
@@ -516,13 +545,20 @@ func (r *Runner) markStoppedLocked(ar *activeRun) {
 }
 
 // stopNote explains a StopInfo to the orchestrator.
-func stopNote(info StopInfo, force bool) string {
+// here: the run executes in this process, so it is certain to end as
+// stopped; a run in another process may have finished its work meanwhile.
+func stopNote(info StopInfo, force, here bool) string {
 	switch info.State {
 	case global.StopStateStopping, global.StopStateAlreadyStopping:
+		calls := fmt.Sprintf("the %d model call(s) out return and are kept", info.InFlight)
 		if force {
-			return fmt.Sprintf("No new task, QA or revision starts; the %d model call(s) out are aborted and not counted. The run then ends and its caller is told once (event stopped).", info.InFlight)
+			calls = fmt.Sprintf("the %d model call(s) out are aborted and not counted", info.InFlight)
 		}
-		return fmt.Sprintf("No new task, QA or revision starts; the %d model call(s) out return and are kept. The run then ends and its caller is told once (event stopped).", info.InFlight)
+		if here {
+			return "No new task, QA or revision starts; " + calls + ". The run then ends and its caller is told once (event stopped)."
+		}
+		return "The process running it sees the request within about half a second: from then on no new task, QA or revision starts, and " + calls +
+			". It ends on its own and its caller is told once: event stopped, or its normal completion if its work finished before it saw the request."
 	case global.StopStateFinishing:
 		return "Its work was already over: it ends with its normal completion."
 	case global.StopStateStopped, global.StopStateAlreadyStopped:

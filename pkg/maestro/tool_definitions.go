@@ -193,7 +193,7 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 		},
 		{
 			Name:        global.ToolFileGet,
-			Description: "Read a file from a project, playbook, or reference domain. The reference domain (source=\"reference\") holds Maestro's built-in guidance - new to Maestro? Call start_here (or read 'start.md'), then explore 'phases/'. Note: to copy a file, use file_copy instead of get+put - it's more efficient and doesn't load content into the conversation.",
+			Description: "Read a file from a project, playbook, or reference domain. The reference domain (source=\"reference\") holds Maestro's built-in guidance - new to Maestro? Call start_here (or read 'start.md'), then explore 'phases/'. Note: to copy a file, use file_copy instead of get+put - it's more efficient and doesn't load content into the conversation. A project file comes back inside an untrusted-content block, with model control tokens such as [INST] replaced by [removed-token]: to change the file, use file_edit rather than writing back what you read.",
 			Parameters: []toolspec.Parameter{
 				{Name: "source", Type: "string", Description: "Domain: 'project' (default), 'playbook', or 'reference'", Required: false},
 				{Name: "project", Type: "string", Description: "Project name (required when source is 'project')", Required: false},
@@ -207,7 +207,7 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 		},
 		{
 			Name:        global.ToolFilePut,
-			Description: "Create or update a file in a project or playbook. Reference is read-only. Note: to copy a file, use file_copy instead of get+put - it's more efficient and doesn't load content into the conversation.",
+			Description: "Create or update a file in a project or playbook. Reference is read-only. Note: to copy a file, use file_copy instead of get+put - it's more efficient and doesn't load content into the conversation. Do not change a project file by writing back content read with file_get: control tokens in it may have been replaced; use file_edit.",
 			Parameters: []toolspec.Parameter{
 				{Name: "source", Type: "string", Description: "Domain: 'project' (default) or 'playbook' (reference is read-only)", Required: false},
 				{Name: "project", Type: "string", Description: "Project name (required when source is 'project')", Required: false},

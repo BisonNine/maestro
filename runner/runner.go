@@ -3250,7 +3250,9 @@ func (r *Runner) buildQAPrompt(project, path string, task *global.Task, knowledg
 		return "", fmt.Errorf("work result not found in results file")
 	}
 
-	// The work is another model's output: QA reads it as data.
+	// The work is another model's output: QA reads it as data, told first
+	// what to do with it.
+	sb.WriteString(qaReviewDirective)
 	sb.WriteString(global.WrapUntrusted(global.SourceWorker, fullResult))
 
 	return sb.String(), nil
@@ -3326,7 +3328,7 @@ func (r *Runner) reviseWork(ctx context.Context, project, path string, task *glo
 	// Include the full QA result so the worker can see all feedback details
 	sb.WriteString("=== QA FEEDBACK ===\n\n")
 	fmt.Fprintf(&sb, "The previous attempt was reviewed by QA and received verdict: %s\n\n", task.QA.Verdict)
-	sb.WriteString("Full QA response:\n")
+	sb.WriteString(reviseDirective)
 
 	// Load QA result from results file
 	resultsDir := r.tasks.GetResultsDir(project)
@@ -3957,6 +3959,7 @@ func (r *Runner) runDispatchExecution(ctx context.Context, req *DispatchRequest,
 	if err != nil {
 		r.logger.Errorf("Dispatch: failed to load task %s: %v", task.UUID, err)
 		r.failTaskPreExecution(req.Project, task, "task_load_failed", err.Error(), nil)
+		run.endWork() // its work is over: the stop watch ends
 		r.deliverCompletions(req.Project, run, []string{path}, notify, completionNotice{})
 		return
 	}
