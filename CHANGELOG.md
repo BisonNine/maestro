@@ -214,7 +214,7 @@ starts with 0.5.16; earlier versions are not recorded here.
 - After a QA verdict `fail` with QA calls left, the task's work status is
   `waiting` (a revision is pending) instead of `done` until the revision is
   saved. `task_status` counts such a task as waiting.
-- Updated the agent SDK (`go.bison9.com/agent`) to v0.2.10 and
+- Updated the agent SDK (`go.bison9.com/agent`) to v0.2.11 and
   `github.com/mark3labs/mcp-go` to v1.10.0.
 
 ### Removed
