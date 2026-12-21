@@ -651,6 +651,36 @@ taskset_reset(
 - The response includes a reminder to call `report_write` (action=start) before running tasks
 - Use this when you want to generate a fresh report with the re-run results
 
+**While a run is in progress:** `taskset_reset`, `taskset_delete`, and
+`task_delete` are refused while a run or dispatch in progress, in any
+process, works on the task set: `cannot reset task set: a run or dispatch is
+in progress on task set: <path>; wait for it to finish` (`cannot delete task
+set: …`, `cannot delete task: …`). A model call the run has out would
+otherwise write its result over the change, or for a task that no longer
+exists. A run works on the task sets it took when it started (while it is
+starting, on any under its path); a run on another task set of the project,
+or one whose work is over and that only awaits the host's confirmation of
+its notifications, does not block them. The check and the change are made
+under the project's run start lock, so no run starts in between. There is no
+way to cancel a run: wait for it to end.
+
+An interrupted run does not block them either. A reset or deletion of a task
+set takes the set out of the records of the interrupted runs that owed it,
+as a take-over does: none of them works in it, gives a call back for it, or
+reports on it again, and nobody is told about it (the project log says
+`Interrupted run <id>: task set <path> was reset or deleted; it no longer
+reports on it`). A record left owing nothing is removed. A notification for
+the set already awaiting the host's confirmation is still handed over.
+Deleting a task leaves the interrupted runs as they are.
+
+Other changes stay allowed during a run, as they do not lose work:
+`task_create` and `list_create_tasks` add tasks, which wait for the next
+`task_run` (a run works only on the tasks it found); `task_update` changes a
+task, and a change to a task the run is working on may be overwritten when
+its call returns; `taskset_update` changes take effect at the next
+`task_run` for limits (read when a run starts), while templates and other
+settings are read when each task's prompt is built.
+
 ---
 
 ## 8. Task Management

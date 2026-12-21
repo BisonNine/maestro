@@ -227,7 +227,9 @@ func (p *Provider) handleTaskSetDelete(call *toolspec.ToolCall) (*toolspec.Resul
 		return nil, fmt.Errorf("%s", "path is required")
 	}
 
-	if err := p.tasks.DeleteTaskSet(project, path); err != nil {
+	if err := p.runner.WithTaskSetIdle(project, path, "delete task set", func() error {
+		return p.tasks.DeleteTaskSet(project, path)
+	}); err != nil {
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
 
@@ -260,7 +262,13 @@ func (p *Provider) handleTaskSetReset(call *toolspec.ToolCall) (*toolspec.Result
 		return nil, fmt.Errorf("%s", "mode is required: specify 'all' to reset all tasks, 'failed' to reset only failed tasks or 'escalated' to reset only escalated tasks")
 	}
 
-	taskSet, resetCount, err := p.tasks.ResetTaskSet(project, path, mode, deleteResults)
+	var taskSet *global.TaskSet
+	var resetCount int
+	err := p.runner.WithTaskSetIdle(project, path, "reset task set", func() error {
+		var err error
+		taskSet, resetCount, err = p.tasks.ResetTaskSet(project, path, mode, deleteResults)
+		return err
+	})
 	if err != nil {
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
@@ -597,7 +605,11 @@ func (p *Provider) handleTaskDelete(call *toolspec.ToolCall) (*toolspec.Result, 
 		return nil, fmt.Errorf("%s", "uuid is required")
 	}
 
-	if err := p.tasks.DeleteTask(project, taskUUID); err != nil {
+	_, path, err := p.tasks.GetTask(project, taskUUID)
+	if err == nil {
+		err = p.runner.WithTaskIdle(project, path, func() error { return p.tasks.DeleteTask(project, taskUUID) })
+	}
+	if err != nil {
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
 

@@ -87,6 +87,18 @@ starts with 0.5.16; earlier versions are not recorded here.
 
 ### Changed
 
+- **BREAKING:** `taskset_reset`, `taskset_delete`, and `task_delete` refuse
+  while a run or dispatch is in progress, in any process, on the task set
+  (`cannot reset task set: a run or dispatch is in progress on task set:
+  <path>; wait for it to finish`, and `cannot delete task set: …`, `cannot
+  delete task: …`). Before, they changed or removed tasks under the run, and
+  a model call that was out then wrote its result over the change. A run on
+  another task set of the project does not block them. An interrupted run
+  does not either: a reset or deletion takes the set out of it, so it no
+  longer works in or reports on that set. Migration: wait for the run to end
+  (its completion notification, or `task_status`), then try again; a run
+  cannot be cancelled.
+
 - `task_run` now also answers `a run is already in progress for project:
   <name>` when another Maestro process sharing the same base directory is
   running that project (two client sessions, or a host and a stand-alone

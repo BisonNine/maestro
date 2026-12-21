@@ -314,6 +314,8 @@ taskset_reset(
 
 Use `taskset_reset` when you need to re-run tasks after fixing issues or changing configuration.
 
+While a `task_run` or `task_dispatch` is in progress on a task set, `taskset_reset`, `taskset_delete`, and `task_delete` on it are refused (`cannot reset task set: a run or dispatch is in progress on task set: <path>; wait for it to finish`). Wait for the completion notification, or check `task_status`, then try again; a run cannot be cancelled. An interrupted run does not block them: the task set is taken out of it, and it no longer reports on it. Adding tasks to the set (`task_create`, `list_create_tasks`) and `task_update` stay allowed during a run: new tasks wait for the next `task_run`, and a change to a task the run is working on may be overwritten by it.
+
 ### QA Workflow
 
 Tasks can include a QA phase for verification:

@@ -3297,6 +3297,43 @@ run_test "16.6.8 The project log says the run was superseded" \
     "{\"project\":\"$RECOVER_PROJECT\"}" \
     'Interrupted run dead0001 superseded by a new run'
 
+# A run in progress on "main": its record, and its lock held by a process
+# (perl's flock is the flock(2) Maestro uses). Stopped below.
+printf '%s\n' "{\"id\":\"live0001-run\",\"kind\":\"run\",\"project\":\"$RECOVER_PROJECT\",\"task_sets\":[\"main\"],\"state\":\"running\",\"resumes\":0,\"started_at\":\"2026-01-01T00:00:00Z\",\"last_started_at\":\"2026-01-01T00:00:00Z\"}" > "$RECOVER_RUNS/live0001-run.json"
+LOCK_READY="$TEST_ROOT/live0001.ready"
+rm -f "$LOCK_READY"
+perl -MFcntl=:flock -e 'open(my $f, ">", $ARGV[0]) or die; flock($f, LOCK_EX) or die; open(my $r, ">", $ARGV[1]) or die; close($r); sleep 600' \
+    "$RECOVER_RUNS/live0001-run.lock" "$LOCK_READY" &
+LOCK_HOLDER=$!
+for i in $(seq 1 50); do [ -e "$LOCK_READY" ] && break; sleep 0.1; done
+
+run_test_expect_fail "16.6.9 taskset_reset refused while a run is in progress on the set" \
+    "taskset_reset" \
+    "{\"project\":\"$RECOVER_PROJECT\",\"path\":\"main\",\"mode\":\"all\"}" \
+    "cannot reset task set: a run or dispatch is in progress on task set: main; wait for it to finish"
+run_test_expect_fail "16.6.10 taskset_delete refused while a run is in progress on the set" \
+    "taskset_delete" \
+    "{\"project\":\"$RECOVER_PROJECT\",\"path\":\"main\"}" \
+    "cannot delete task set: a run or dispatch is in progress on task set: main; wait for it to finish"
+
+# The process stops: the run is interrupted.
+kill "$LOCK_HOLDER" 2>/dev/null
+wait "$LOCK_HOLDER" 2>/dev/null
+rm -f "$LOCK_READY"
+
+run_test "16.6.11 taskset_reset allowed once the run is interrupted" \
+    "taskset_reset" \
+    "{\"project\":\"$RECOVER_PROJECT\",\"path\":\"main\",\"mode\":\"all\"}" \
+    '"tasks_reset":1'
+echo "  16.6.12 The reset set is taken out of the interrupted run, whose record goes"
+if [ ! -e "$RECOVER_RUNS/live0001-run.json" ]; then
+    echo "    ${GREEN}PASS${NC}: record removed"
+    PASS_COUNT=$((PASS_COUNT + 1))
+else
+    echo "    ${RED}FAIL${NC}: record still there: $(cat "$RECOVER_RUNS/live0001-run.json")"
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+fi
+
 if [ "$PRESERVE_TEST_DIR" = false ]; then
     cleanup_silent "project_delete" "{\"name\":\"$RECOVER_PROJECT\"}"
 fi

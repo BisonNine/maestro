@@ -304,7 +304,7 @@ func (r *Runner) prepareRecovery(ar *activeRun, project string, opts RecoverOpti
 		return recoverDone
 	}
 
-	if len(rec.Outbox) > 0 && (rec.State == global.RunStateAwaitingDelivery || rec.State == global.RunStateGivenUp) {
+	if len(rec.Outbox) > 0 && (rec.State == global.RunStateAwaitingDelivery || rec.State == global.RunStateGivenUp || len(rec.TaskSets) == 0) {
 		if !opts.Resume {
 			ar.unlockLocked()
 			return recoverDone
@@ -376,6 +376,21 @@ func (r *Runner) prepareRecovery(ar *activeRun, project string, opts RecoverOpti
 		return recoverDone
 	}
 	return recoverContinue
+}
+
+// owedSets returns the task sets the run reports on: those in its record, and
+// those whose notification awaits the host's confirmation although the set
+// was taken out of the record since (reset or deleted, WithTaskSetIdle).
+func owedSets(rec RunRecord) []string {
+	sets := slices.Clone(rec.TaskSets)
+	extra := make([]string, 0, len(rec.Outbox))
+	for path := range rec.Outbox {
+		if !slices.Contains(sets, path) {
+			extra = append(extra, path)
+		}
+	}
+	slices.Sort(extra)
+	return append(sets, extra...)
 }
 
 // notifiedAll reports whether the run has reported on every task set it owes.
@@ -467,7 +482,7 @@ func (r *Runner) giveUp(ar *activeRun, att Attachment, opts RecoverOptions) {
 				return
 			}
 			r.logger.Infof("Recover: run %s of project %s had finished its tasks; reporting", rec.ID, rec.Project)
-			r.deliverCompletions(rec.Project, ar, rec.TaskSets, att.Notify, completionNotice{})
+			r.deliverCompletions(rec.Project, ar, owedSets(rec), att.Notify, completionNotice{})
 			r.settleSupersedes(ar)
 			ar.end()
 			return
@@ -489,7 +504,7 @@ func (r *Runner) giveUp(ar *activeRun, att Attachment, opts RecoverOptions) {
 			kindWord(rec.Kind), shortRunID(rec.ID), reason, left, continueHint(&rec)))
 	}
 	_ = startLock.Unlock()
-	r.deliverCompletions(rec.Project, ar, rec.TaskSets, att.Notify, completionNotice{
+	r.deliverCompletions(rec.Project, ar, owedSets(rec), att.Notify, completionNotice{
 		event:   callbackEventInterrupted,
 		code:    callbackErrorInterrupted,
 		message: reason,
@@ -599,7 +614,7 @@ func (r *Runner) resume(ar *activeRun, att Attachment, opts RecoverOptions) {
 		eligibleTasks: eligible,
 		result:        &global.RunResult{Project: rec.Project, Path: rec.Path, TasksFound: len(eligible)},
 		notify:        att.Notify,
-		callbackSets:  rec.TaskSets,
+		callbackSets:  owedSets(rec),
 	}
 	r.activeRuns.Add(1)
 	go func() {

@@ -668,7 +668,7 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 		},
 		{
 			Name:        global.ToolTaskSetDelete,
-			Description: "Delete a task set and all its tasks.",
+			Description: "Delete a task set and all its tasks. Refused while a run or dispatch is in progress on the task set.",
 			Parameters: []toolspec.Parameter{
 				{Name: "project", Type: "string", Description: "Project name", Required: false},
 				{Name: "path", Type: "string", Description: "Task set path", Required: false},
@@ -678,7 +678,7 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 		},
 		{
 			Name:        global.ToolTaskSetReset,
-			Description: "Reset tasks in a task set to waiting status. Requires 'mode' parameter to specify which tasks to reset.",
+			Description: "Reset tasks in a task set to waiting status. Requires 'mode' parameter to specify which tasks to reset. Refused while a run or dispatch is in progress on the task set.",
 			Parameters: []toolspec.Parameter{
 				{Name: "project", Type: "string", Description: "Project name", Required: false},
 				{Name: "path", Type: "string", Description: "Task set path", Required: false},
@@ -765,7 +765,7 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 		},
 		{
 			Name:        global.ToolTaskDelete,
-			Description: "Delete a task by UUID.",
+			Description: "Delete a task by UUID. Refused while a run or dispatch is in progress on its task set.",
 			Parameters: []toolspec.Parameter{
 				{Name: "project", Type: "string", Description: "Project name", Required: false},
 				{Name: "uuid", Type: "string", Description: "Task UUID", Required: false},
