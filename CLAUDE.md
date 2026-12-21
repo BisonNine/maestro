@@ -6,11 +6,20 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Maestro is a Go-based MCP (Model Context Protocol) server that provides general-purpose orchestration capabilities for LLMs. It implements a file-backed library system, project-scoped task management, and multi-LLM dispatch functionality for complex, multi-step analysis workflows.
 
-**Current Status**: ✅ **IMPLEMENTED** - Full working implementation with all core features complete. Ready for testing and deployment.
+## Status: released
+
+Maestro is released and depended on, both as a stand-alone MCP server and as
+a library embedded by hosts.
+
+- **Ask first** before any breaking change or deprecation: tool names and
+  arguments, result shapes, the on-disk project format, the host API in
+  `pkg/maestro`, and config keys. Say what would break.
+- **Ask first** before adding compatibility code (old names, aliases, old
+  formats). Never add it on your own initiative.
 
 ## Architecture
 
-This is a **single-user, stdio-based MCP server** implemented in Go using the `github.com/mark3labs/mcp-go` library. The system is designed around three core components:
+Maestro runs as a **stdio MCP server** (`main.go`, `server/`, using `github.com/mark3labs/mcp-go`) and is also **embedded as a library** by hosts through `pkg/maestro`, which registers the same tools with the agent SDK (`go.bison9.com/agent`). The system is designed around these core components:
 
 ### Core Components
 1. **File-backed Library**: Category-organized object store with configurable read-only and writable sections
@@ -25,42 +34,28 @@ This is a **single-user, stdio-based MCP server** implemented in Go using the `g
 
 ## Project Structure
 
-The project follows a flat package structure:
+Packages (one directory each, flat):
 ```
-main.go                      # CLI entry point with config handling
-
-config/
-  config.go                  # Configuration loading and validation
-  config_test.go            # Configuration tests
-
-library/
-  library.go                 # File-backed object store operations
-  operations.go              # Additional library operations
-
-projects/
-  projects.go                # Project management (metadata, logs, sublists)
-
-tasks/
-  tasks.go                   # Task management (works with projects package)
-
-lists/
-  service.go                 # Structured list management across all domains
-
-llm/
-  client.go                  # LLM dispatch and HTTP client handling
-
-server/
-  server.go                  # MCP server integration and tool registration
-  handlers.go                # MCP tool handler implementations
-
-logging/
-  logging.go                 # Structured logging setup
-
-app/
-  app.go                     # Application identity: name, version, copyright (accessors only)
-
-global/
-  constants.go               # Shared string constants and tool names
+main.go            CLI entry point and config handling
+app/               application identity: name, version, copyright
+config/            configuration loading and validation
+global/            shared constants (tool names), types, and helpers
+library/           file-backed object store operations
+projects/          projects: metadata, logs, files
+tasks/             task sets and tasks (works with projects)
+lists/             structured lists across reference, playbooks, and projects
+playbooks/         playbook directories and their files
+reference/         embedded read-only reference documentation
+runner/            automated task execution (worker, QA, retries, run records)
+reporting/         reports and report templates
+templates/         JSON schema validation of worker and QA responses
+knowledge/         seam for a host's knowledge bases (embedded use only)
+llm/               LLM dispatch clients
+logging/           structured logging
+server/            stdio MCP server
+pkg/maestro/       tool definitions and handlers; the host API; docs/ai is the embedded reference
+internal/runlock/  file locks behind run records
+internal/testutil/ test helpers
 ```
 
 ## Configuration
@@ -78,15 +73,11 @@ Configuration defines:
 ## Key Implementation Requirements
 
 ### MCP Tools
-- `library.*`: get_item, put_item, append_item, list_items, search_items, rename_item, delete_item, list_categories
-- `projects.*`: create, get, update, list, delete, append_log, get_log
-- `tasks.*`: create_task, get_task, list_tasks, update_task, append_log, delete_list
-- `list_*`: list_list, list_get, list_get_summary, list_create, list_delete, list_rename (6 tools)
-- `list_item_*`: list_item_add, list_item_update, list_item_remove, list_item_rename, list_item_get, list_item_search (6 tools)
-- `list_create_tasks`: Create tasks from list items
-- `llm_list`: List configured LLMs with enabled status
-- `llm_dispatch`: Call configured LLMs with context injection (only enabled LLMs)
-- `health`: Check system health (base dir, enabled LLMs, etc.)
+
+Tool names are constants in `global/constants.go`; their arguments are declared
+in `pkg/maestro/tool_definitions.go` (`TestToolArgsMatchHandlers` checks them
+against the handlers). The tool reference for users is `docs/human/technical.md`,
+and for LLMs `pkg/maestro/docs/ai`.
 
 ### Critical Security Features
 - Path traversal prevention for all file operations
@@ -106,11 +97,12 @@ The Makefile is the interface (see `~/.claude/standards/makefile.md`):
 
 ```bash
 make            # run the full test suite, then build ./maestro (only if tests pass)
-make test       # the one gate: govulncheck, go vet, go test -race -count=1, and ./test.sh (452 MCP checks)
+make test       # the one gate: govulncheck, go vet, go test -race -count=1, and ./test.sh (MCP checks)
 make build      # build ./maestro at the project root, no tests
 make clean      # remove ./maestro, test artifacts and the Go test cache
 make install    # install ./maestro: /usr/local/bin as root, otherwise ~/bin (must exist)
 make fmt / vet / lint
+make update     # update all dependencies to their latest versions (go get -u, go mod tidy)
 
 # Run with custom config
 ./maestro --config ./example-config.json
@@ -141,19 +133,20 @@ The system is designed for LLMs to:
 4. Maintain audit trails via per-item outputs + task logs
 5. Support resumption across interruptions
 
-## Key Files for Implementation
-
-- `IMPLEMENT.md`: Complete technical specification (74KB document)
-- Defines all MCP tool schemas, error handling, and orchestration patterns
-- Contains appendices for configuration examples and LLM guidance
-- Specifies OpenAI-compatible API integration for LLM dispatch
-
 ## Dependencies
 
-✅ **CONFIGURED**:
-- `github.com/mark3labs/mcp-go@v0.43.1`: MCP server framework
-- Standard library for file operations, HTTP client, JSON handling
-- No additional external dependencies required
+- `github.com/mark3labs/mcp-go`: MCP server framework (stand-alone server)
+- `go.bison9.com/agent`: agent SDK (tool specs for embedding hosts); a
+  first-party library, kept at its latest release
+
+## Changelog
+
+Record every change an operator or integrator can see (tool names,
+parameters and results, config keys and defaults, CLI flags, security
+behaviour, dependency updates) in `CHANGELOG.md` in the same commit. Add it
+under the topmost `## [x.y.z]` section, which matches the version in
+`app/app.go`; there is no `[Unreleased]` section. Headings, in order, with
+empty ones omitted: Security, Added, Changed, Deprecated, Removed, Fixed.
 
 ## Notes
 
@@ -161,7 +154,7 @@ The system is designed for LLMs to:
 - All logs must use format: `YYYY-MM-DD HH:MM:SS [PRIORITY] <message>`
 - String constants should be defined in global package to avoid typos
 - Error handling must map to appropriate MCP error codes
-- Backward compatibility is not required for any aspect of Maestro. This is unreleased code and should be clean. No legacy code, no backwards compat. We want to arrive a nice clean well-implemented product we are proud of.
+- Maestro is released: see "Status" above before changing anything an operator, integrator, or host depends on.
 - Always compile maestro and use the test script: `make test` does both. The binary is built at the project root (`./maestro`), never in `bin/`; `test.sh` builds and uses that binary.
 - DO NOT kill running Maestro instances - they are likely in use by a MCP client.
 - Always run `make test` after code changes

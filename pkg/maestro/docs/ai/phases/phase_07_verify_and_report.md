@@ -88,6 +88,9 @@ Use this phase when:
        qa_passed=false         # Show only failed QA
      )
      ```
+     `qa_passed=false` is the same as `qa_verdict="fail"`; use
+     `qa_verdict="escalate"` for escalated tasks. Tasks without QA enabled are
+     always included.
 
 7. **Add custom content to reports**
    - Use `report_write` (action=append) to add custom sections:

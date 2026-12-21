@@ -5,7 +5,10 @@
 
 package global
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 // Project represents a project with its metadata
 type Project struct {
@@ -270,6 +273,14 @@ type RunRequest struct {
 	// Billing, when set, is the billing code for every task the run executes,
 	// replacing any code stored on them. Only an embedding host uses it.
 	Billing string `json:"billing,omitempty"`
+	// Target is opaque data an embedding host attaches to the run so it can
+	// find the caller again; Maestro stores it in the run record unread.
+	Target json.RawMessage `json:"-"`
+	// ConfirmDelivery keeps the run's record after its completion
+	// notifications are handed to the sink, until the host confirms each one
+	// with Runner.Delivered; after a restart, Runner.Recover hands the
+	// unconfirmed ones over again.
+	ConfirmDelivery bool `json:"-"`
 }
 
 // RunResult represents the result of a runner execution

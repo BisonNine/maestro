@@ -30,6 +30,14 @@ func NewRateLimiter(maxRequests, periodSeconds int) *RateLimiter {
 // Wait blocks until the rate limit allows a new request
 // Returns the time waited
 func (r *RateLimiter) Wait() time.Duration {
+	waited, _ := r.WaitOrStop(nil)
+	return waited
+}
+
+// WaitOrStop is Wait that gives up when stop is closed (a run stopped by
+// task_stop), without taking a request; ok is false then. A nil stop never
+// closes.
+func (r *RateLimiter) WaitOrStop(stop <-chan struct{}) (waited time.Duration, ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -48,7 +56,7 @@ func (r *RateLimiter) Wait() time.Duration {
 	// If under limit, allow immediately
 	if len(r.requests) < r.maxRequests {
 		r.requests = append(r.requests, now)
-		return 0
+		return 0, true
 	}
 
 	// Calculate wait time until oldest request expires
@@ -58,7 +66,14 @@ func (r *RateLimiter) Wait() time.Duration {
 	// Actually wait (release lock during wait)
 	if waitDuration > 0 {
 		r.mu.Unlock()
-		time.Sleep(waitDuration)
+		timer := time.NewTimer(waitDuration)
+		select {
+		case <-timer.C:
+		case <-stop:
+			timer.Stop()
+			r.mu.Lock() // released by the deferred Unlock
+			return 0, false
+		}
 		r.mu.Lock()
 
 		// Re-record this request after waiting
@@ -76,7 +91,7 @@ func (r *RateLimiter) Wait() time.Duration {
 	r.requests = validRequests
 	r.requests = append(r.requests, now)
 
-	return waitDuration
+	return waitDuration, true
 }
 
 // Available returns the number of requests available before hitting the limit

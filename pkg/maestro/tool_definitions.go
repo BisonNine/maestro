@@ -5,6 +5,13 @@ import (
 	"go.bison9.com/maestro/global"
 )
 
+// taskStopDescription is the task_stop tool's description.
+const taskStopDescription = "Stop a task_run or task_dispatch that is in progress, when its work is no longer wanted or is taking too long. " +
+	"No new task, QA review, or revision starts. Without force, the model calls already out finish and their results are kept; with force=true they are aborted and not counted. " +
+	"Tasks not finished stay waiting and finished tasks keep their results: call task_run later to continue (with the dispatch's path for a dispatch). " +
+	"Returns at once with each run or dispatch it found and what it did; the run then ends on its own, and its caller gets one completion notification with event \"stopped\". " +
+	"An interrupted run (its process stopped) is marked stopped and is not resumed. Without path, stops every run and dispatch in the project."
+
 func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 	return []toolspec.ToolDefinition{
 		{
@@ -122,6 +129,7 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 			Parameters: []toolspec.Parameter{
 				{Name: "project", Type: "string", Description: "Project name", Required: false},
 				{Name: "message", Type: "string", Description: "Log message", Required: false},
+				{Name: "task", Type: "string", Description: "Task identifier, such as a task UUID (optional). When given, the message goes to that task's own log, stored with the project's results, instead of the project log. Must not contain / or \\.", Required: false},
 			},
 			Handler: p.handleProjectLogAppend,
 			Hints:   nil,
@@ -133,6 +141,7 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 				{Name: "project", Type: "string", Description: "Project name", Required: false},
 				{Name: "limit", Type: "number", Description: "Maximum number of entries to return", Required: false},
 				{Name: "offset", Type: "number", Description: "Number of entries to skip", Required: false},
+				{Name: "task", Type: "string", Description: "Task identifier given to project_log_append (optional). When given, returns that task's own log instead of the project log. Must not contain / or \\.", Required: false},
 			},
 			Handler: p.handleProjectLogGet,
 			Hints:   &toolspec.ToolHints{ReadOnly: toolspec.Allow(true)},
@@ -184,7 +193,7 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 		},
 		{
 			Name:        global.ToolFileGet,
-			Description: "Read a file from a project, playbook, or reference domain. The reference domain (source=\"reference\") holds Maestro's built-in guidance - new to Maestro? Call start_here (or read 'start.md'), then explore 'phases/'. Note: to copy a file, use file_copy instead of get+put - it's more efficient and doesn't load content into the conversation.",
+			Description: "Read a file from a project, playbook, or reference domain. The reference domain (source=\"reference\") holds Maestro's built-in guidance - new to Maestro? Call start_here (or read 'start.md'), then explore 'phases/'. Note: to copy a file, use file_copy instead of get+put - it's more efficient and doesn't load content into the conversation. A project file comes back inside an untrusted-content block, with model control tokens such as [INST] replaced by [removed-token]: to change the file, use file_edit rather than writing back what you read.",
 			Parameters: []toolspec.Parameter{
 				{Name: "source", Type: "string", Description: "Domain: 'project' (default), 'playbook', or 'reference'", Required: false},
 				{Name: "project", Type: "string", Description: "Project name (required when source is 'project')", Required: false},
@@ -198,7 +207,7 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 		},
 		{
 			Name:        global.ToolFilePut,
-			Description: "Create or update a file in a project or playbook. Reference is read-only. Note: to copy a file, use file_copy instead of get+put - it's more efficient and doesn't load content into the conversation.",
+			Description: "Create or update a file in a project or playbook. Reference is read-only. Note: to copy a file, use file_copy instead of get+put - it's more efficient and doesn't load content into the conversation. Do not change a project file by writing back content read with file_get: control tokens in it may have been replaced; use file_edit.",
 			Parameters: []toolspec.Parameter{
 				{Name: "source", Type: "string", Description: "Domain: 'project' (default) or 'playbook' (reference is read-only)", Required: false},
 				{Name: "project", Type: "string", Description: "Project name (required when source is 'project')", Required: false},
@@ -389,7 +398,7 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 				{Name: "source", Type: "string", Description: "Source domain: 'project' (default), 'playbook', or 'reference'", Required: false},
 				{Name: "project", Type: "string", Description: "Project name (required when source is 'project')", Required: false},
 				{Name: "playbook", Type: "string", Description: "Playbook name (required when source is 'playbook')", Required: false},
-				{Name: "complete", Type: "string", Description: "Filter by complete status (projects only): 'true', 'false', or '' (no filter)", Required: false},
+				{Name: "complete", Type: "boolean", Description: "Filter by complete status (projects only): true for complete items only, false for incomplete items only; omit for no filter", Required: false},
 				{Name: "offset", Type: "number", Description: "Number of items to skip", Required: false},
 				{Name: "limit", Type: "number", Description: "Maximum number of items", Required: false},
 			},
@@ -406,6 +415,7 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 				{Name: "project", Type: "string", Description: "Project name (required when source is 'project')", Required: false},
 				{Name: "playbook", Type: "string", Description: "Playbook name (required when source is 'playbook')", Required: false},
 				{Name: "description", Type: "string", Description: "List description (optional)", Required: false},
+				{Name: "items", Type: "array", Items: "object", Description: "Initial items (optional). Each item is an object with title and content (strings, required), an optional id (string; an item without one gets an id as list_item_add assigns it, item-001, item-002, and so on, and two items with the same id are refused), and optional source_doc and section (strings), tags (array of strings), and complete (boolean). A value that is not an array of such objects is refused and no list is created.", Required: false},
 			},
 			Handler: p.handleListCreate,
 			Hints:   nil,
@@ -464,6 +474,7 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 				{Name: "playbook", Type: "string", Description: "Playbook name (required when source is 'playbook')", Required: false},
 				{Name: "source_doc", Type: "string", Description: "Source document reference (optional)", Required: false},
 				{Name: "section", Type: "string", Description: "Section within source document (optional)", Required: false},
+				{Name: "tags", Type: "array", Items: "string", Description: "Tags stored on the item, for list_item_search to filter on (optional)", Required: false},
 			},
 			Handler: p.handleListItemAdd,
 			Hints:   nil,
@@ -481,6 +492,7 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 				{Name: "content", Type: "string", Description: "New item content (optional)", Required: false},
 				{Name: "source_doc", Type: "string", Description: "New source document reference (optional)", Required: false},
 				{Name: "section", Type: "string", Description: "New section (optional)", Required: false},
+				{Name: "tags", Type: "array", Items: "string", Description: "Replace the item's tags with these (optional; omit to keep them, an empty array removes them). Ignored when clear_tags is true.", Required: false},
 				{Name: "clear_tags", Type: "boolean", Description: "Set to true to clear all tags", Required: false},
 				{Name: "complete", Type: "boolean", Description: "Mark item as complete (true) or incomplete (false). Cannot be set to true for playbook lists.", Required: false},
 			},
@@ -538,7 +550,8 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 				{Name: "query", Type: "string", Description: "Search query (matches id or content, case-insensitive)", Required: false},
 				{Name: "source_doc", Type: "string", Description: "Filter by source document (exact match)", Required: false},
 				{Name: "section", Type: "string", Description: "Filter by section (exact match)", Required: false},
-				{Name: "complete", Type: "string", Description: "Filter by complete status (projects only): 'true', 'false', or '' (no filter)", Required: false},
+				{Name: "tags", Type: "array", Items: "string", Description: "Filter by tags: only items that have every one of these tags (exact, case-sensitive match) (optional)", Required: false},
+				{Name: "complete", Type: "boolean", Description: "Filter by complete status (projects only): true for complete items only, false for incomplete items only; omit for no filter", Required: false},
 				{Name: "offset", Type: "number", Description: "Number of results to skip", Required: false},
 				{Name: "limit", Type: "number", Description: "Maximum number of results", Required: false},
 			},
@@ -585,6 +598,8 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 				{Name: "title", Type: "string", Description: "Task set title", Required: false},
 				{Name: "description", Type: "string", Description: "Task set description", Required: false},
 				{Name: "parallel", Type: "boolean", Description: "Enable parallel task execution. Set to true if tasks are independent and can run concurrently for efficiency. Default: false (sequential).", Required: false},
+				{Name: "max_worker", Type: "number", Description: "Maximum worker LLM calls per task, 1 to 5. Every worker call counts: the first, each retry after a failed call or a response that fails schema validation, and each revision after QA fails. Default: 2; 0 or omitted uses the default.", Required: false},
+				{Name: "max_qa", Type: "number", Description: "Maximum QA LLM calls per task, 1 to 5. Used only by tasks with QA enabled: when QA fails the work, the worker revises it and QA runs again until this many QA calls have been made. Default: 2; 0 or omitted uses the default.", Required: false},
 				{Name: "worker_response_template", Type: "string", Description: "Path to JSON schema file for worker responses", Required: false},
 				{Name: "worker_report_template", Type: "string", Description: "Path to markdown template for worker reports", Required: false},
 				{Name: "qa_response_template", Type: "string", Description: "Path to JSON schema file for QA responses", Required: false},
@@ -623,12 +638,14 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 				{Name: "path", Type: "string", Description: "Task set path", Required: false},
 				{Name: "title", Type: "string", Description: "New title (optional)", Required: false},
 				{Name: "description", Type: "string", Description: "New description (optional)", Required: false},
-				{Name: "parallel", Type: "string", Description: "Set parallel execution: 'true' or 'false'. Use true if tasks are independent (optional).", Required: false},
+				{Name: "parallel", Type: "boolean", Description: "Set parallel execution: true or false. Use true if tasks are independent (optional; omit to keep the current setting).", Required: false},
+				{Name: "max_worker", Type: "number", Description: "Maximum worker LLM calls per task, 1 to 5. Every worker call counts: the first, each retry after a failed call or a response that fails schema validation, and each revision after QA fails. Omit to keep the current value; 0 resets it to the default, 2 (optional).", Required: false},
+				{Name: "max_qa", Type: "number", Description: "Maximum QA LLM calls per task, 1 to 5. Used only by tasks with QA enabled: when QA fails the work, the worker revises it and QA runs again until this many QA calls have been made. Omit to keep the current value; 0 resets it to the default, 2 (optional).", Required: false},
 				{Name: "worker_response_template", Type: "string", Description: "Path to JSON schema file for worker responses", Required: false},
 				{Name: "worker_report_template", Type: "string", Description: "Path to markdown template for worker reports", Required: false},
 				{Name: "qa_response_template", Type: "string", Description: "Path to JSON schema file for QA responses", Required: false},
 				{Name: "qa_report_template", Type: "string", Description: "Path to markdown template for QA reports", Required: false},
-				{Name: "skip_validation", Type: "string", Description: "Set skip_validation: 'true' or 'false' (optional)", Required: false},
+				{Name: "skip_validation", Type: "boolean", Description: "Set skip_validation: true or false (optional; omit to keep the current setting)", Required: false},
 				{Name: "callback_url", Type: "string", Description: "URL to POST completion notification when tasks finish (optional)", Required: false},
 			},
 			Handler: p.handleTaskSetUpdate,
@@ -658,7 +675,7 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 		},
 		{
 			Name:        global.ToolTaskSetDelete,
-			Description: "Delete a task set and all its tasks.",
+			Description: "Delete a task set and all its tasks. Refused while a run or dispatch is in progress on the task set.",
 			Parameters: []toolspec.Parameter{
 				{Name: "project", Type: "string", Description: "Project name", Required: false},
 				{Name: "path", Type: "string", Description: "Task set path", Required: false},
@@ -668,7 +685,7 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 		},
 		{
 			Name:        global.ToolTaskSetReset,
-			Description: "Reset tasks in a task set to waiting status. Requires 'mode' parameter to specify which tasks to reset.",
+			Description: "Reset tasks in a task set to waiting status. Requires 'mode' parameter to specify which tasks to reset. Refused while a run or dispatch is in progress on the task set.",
 			Parameters: []toolspec.Parameter{
 				{Name: "project", Type: "string", Description: "Project name", Required: false},
 				{Name: "path", Type: "string", Description: "Task set path", Required: false},
@@ -698,7 +715,6 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 				{Name: "qa_instructions_text", Type: "string", Description: "QA inline instructions text", Required: false},
 				{Name: "qa_prompt", Type: "string", Description: "QA direct prompt text", Required: false},
 				{Name: "qa_llm_model_id", Type: "string", Description: "QA LLM model ID", Required: false},
-				{Name: "qa_max_iterations", Type: "number", Description: "Maximum QA retry iterations", Required: false},
 				{Name: "knowledge", Type: "object", Description: knowledgeParamDescription, Required: false},
 			},
 			Handler: p.handleTaskCreate,
@@ -756,7 +772,7 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 		},
 		{
 			Name:        global.ToolTaskDelete,
-			Description: "Delete a task by UUID.",
+			Description: "Delete a task by UUID. Refused while a run or dispatch is in progress on its task set.",
 			Parameters: []toolspec.Parameter{
 				{Name: "project", Type: "string", Description: "Project name", Required: false},
 				{Name: "uuid", Type: "string", Description: "Task UUID", Required: false},
@@ -771,7 +787,7 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 				{Name: "project", Type: "string", Description: "Project name", Required: false},
 				{Name: "path", Type: "string", Description: "Task set path prefix to filter (optional)", Required: false},
 				{Name: "type", Type: "string", Description: "Filter by task type (optional)", Required: false},
-				{Name: "parallel", Type: "string", Description: "Override taskset parallel setting: 'true' or 'false' (optional, defaults to taskset setting)", Required: false},
+				{Name: "parallel", Type: "boolean", Description: "Override the task set's parallel setting: true or false (optional; omit to use the task set's setting)", Required: false},
 				{Name: "billing", Type: "string", Description: billingRunDescription, Required: false},
 			},
 			Handler: p.handleTaskRun,
@@ -781,8 +797,19 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 			Async: true,
 		},
 		{
+			Name:        global.ToolTaskStop,
+			Description: taskStopDescription,
+			Parameters: []toolspec.Parameter{
+				{Name: "project", Type: "string", Description: "Project name", Required: true},
+				{Name: "path", Type: "string", Description: "Task set path: stop only the run or dispatch working on this task set (optional; omit to stop every run and dispatch in the project)", Required: false},
+				{Name: "force", Type: "boolean", Description: "Also abort the model calls already out, instead of letting them return (optional; default false). Aborted calls are not counted against max_worker or max_qa.", Required: false},
+			},
+			Handler: p.handleTaskStop,
+			Hints:   nil,
+		},
+		{
 			Name:        global.ToolTaskStatus,
-			Description: "Get current status of tasks in a project, including counts by status and whether a run is in progress.",
+			Description: "Get current status of tasks in a project, including counts by status, whether a run is in progress, and any interrupted runs (under runs) with the reason and what to do.",
 			Parameters: []toolspec.Parameter{
 				{Name: "project", Type: "string", Description: "Project name", Required: false},
 				{Name: "path", Type: "string", Description: "Task set path prefix to filter (optional)", Required: false},
@@ -826,9 +853,9 @@ func (p *Provider) getToolDefinitions() []toolspec.ToolDefinition {
 				{Name: "path", Type: "string", Description: "Task set path prefix to filter (optional)", Required: false},
 				{Name: "status", Type: "string", Description: "Filter by work status (optional)", Required: false},
 				{Name: "type", Type: "string", Description: "Filter by task type (optional)", Required: false},
-				{Name: "qa_passed", Type: "boolean", Description: "Filter by QA passed status (optional)", Required: false},
-				{Name: "qa_severity", Type: "string", Description: "Filter by QA severity (optional)", Required: false},
-				{Name: "format", Type: "string", Description: "Output format: markdown (default) or json", Required: false},
+				{Name: "qa_verdict", Type: "string", Enum: []any{global.QAVerdictPass, global.QAVerdictFail, global.QAVerdictEscalate}, Description: "Filter by QA verdict: pass, fail, or escalate (optional). Tasks without QA enabled are always included; tasks with QA enabled but no verdict yet are left out.", Required: false},
+				{Name: "qa_passed", Type: "boolean", Description: "Shorthand for qa_verdict: true is pass, false is fail (optional). Tasks without QA enabled are always included. Refused if qa_verdict is also given and disagrees.", Required: false},
+				{Name: "format", Type: "string", Enum: []any{"markdown", "md", "json"}, Description: "Output format: markdown (default; md is the same) or json. Any other value is refused.", Required: false},
 				{Name: "output", Type: "string", Description: "File path to save report (optional)", Required: false},
 			},
 			Handler: p.handleTaskReport,

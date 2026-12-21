@@ -31,6 +31,21 @@ func setupTestRunner(t *testing.T) (*testRunner, string) {
 	if err != nil {
 		t.Fatalf("Failed to create temp dir: %v", err)
 	}
+	return setupTestRunnerInDir(t, tmpDir), tmpDir
+}
+
+// setupTestRunnerInDir builds a test runner on an existing base directory. A
+// second call on the same directory plays a new process on the same data.
+func setupTestRunnerInDir(t *testing.T, tmpDir string) *testRunner {
+	t.Helper()
+	return setupTestRunnerInDirWithRunner(t, tmpDir, "")
+}
+
+// setupTestRunnerInDirWithRunner is setupTestRunnerInDir with extra runner
+// settings: JSON members, each followed by a comma, such as
+// `"round_delay_seconds": 2,`.
+func setupTestRunnerInDirWithRunner(t *testing.T, tmpDir, runnerExtra string) *testRunner {
+	t.Helper()
 
 	// Create subdirectories
 	projectsDir := filepath.Join(tmpDir, "projects")
@@ -67,6 +82,7 @@ func setupTestRunner(t *testing.T) (*testRunner, string) {
 			}
 		],
 		"runner": {
+			` + runnerExtra + `
 			"max_concurrent": 2,
 			"max_attempts": 3,
 			"retry_delay_seconds": 1,
@@ -121,7 +137,7 @@ func setupTestRunner(t *testing.T) (*testRunner, string) {
 		Runner:   runner,
 		projects: projectsService,
 		tasks:    tasksService,
-	}, tmpDir
+	}
 }
 
 // testRunner wraps Runner with test helper services

@@ -9,7 +9,9 @@ import (
 	"go.bison9.com/agent/toolspec"
 
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 
 	"go.bison9.com/maestro/global"
 )
@@ -50,7 +52,7 @@ func (p *Provider) handleListGet(call *toolspec.ToolCall) (*toolspec.Result, err
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
 
-	return createJSONResult(result)
+	return createUntrustedJSONResult(global.SourceList, result)
 }
 
 func (p *Provider) handleListGetSummary(call *toolspec.ToolCall) (*toolspec.Result, error) {
@@ -58,7 +60,7 @@ func (p *Provider) handleListGetSummary(call *toolspec.ToolCall) (*toolspec.Resu
 	project := parseString(call.Args, "project", "")
 	playbook := parseString(call.Args, "playbook", "")
 	listName := parseString(call.Args, "list", "")
-	completeFilter := parseString(call.Args, "complete", "")
+	completeFilter := completeFilterArg(call.Args)
 	offset := int(parseFloat64(call.Args, "offset", 0))
 	limit := int(parseFloat64(call.Args, "limit", 0))
 
@@ -73,7 +75,7 @@ func (p *Provider) handleListGetSummary(call *toolspec.ToolCall) (*toolspec.Resu
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
 
-	return createJSONResult(result)
+	return createUntrustedJSONResult(global.SourceList, result)
 }
 
 func (p *Provider) handleListCreate(call *toolspec.ToolCall) (*toolspec.Result, error) {
@@ -93,13 +95,9 @@ func (p *Provider) handleListCreate(call *toolspec.ToolCall) (*toolspec.Result, 
 		return nil, fmt.Errorf("%s", "name parameter is required")
 	}
 
-	// Parse optional initial items
-	var items []global.ListItem
-	args := call.Args
-	if val, ok := args["items"]; ok {
-		if itemsData, err := json.Marshal(val); err == nil {
-			_ = json.Unmarshal(itemsData, &items)
-		}
+	items, err := listItemsArg(call.Args)
+	if err != nil {
+		return &toolspec.Result{ForLLM: err.Error(), IsError: true}, nil
 	}
 
 	if err := p.lists.Create(source, project, playbook, listName, name, description, items); err != nil {
@@ -113,6 +111,83 @@ func (p *Provider) handleListCreate(call *toolspec.ToolCall) (*toolspec.Result, 
 	}
 
 	return createJSONResult(result)
+}
+
+// listItemFieldTypes names the JSON type of each list item field, for the
+// error a field of the wrong type gets.
+var listItemFieldTypes = map[string]string{
+	"id":         "a string",
+	"title":      "a string",
+	"content":    "a string",
+	"source_doc": "a string",
+	"section":    "a string",
+	"tags":       "an array of strings",
+	"complete":   "a boolean",
+}
+
+// listItemsArg reads list_create's optional items argument: an array of item
+// objects. Absent or null means no items. A malformed value is an error that
+// names the element or field that is wrong.
+func listItemsArg(args map[string]any) ([]global.ListItem, error) {
+	raw, ok := args["items"]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return nil, fmt.Errorf("items must be an array of objects")
+	}
+	var elems []json.RawMessage
+	if err := json.Unmarshal(data, &elems); err != nil {
+		return nil, fmt.Errorf("items must be an array of objects")
+	}
+	items := make([]global.ListItem, 0, len(elems))
+	for i, elem := range elems {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(elem, &fields); err != nil || fields == nil {
+			return nil, fmt.Errorf("items[%d] must be an object", i)
+		}
+		var item global.ListItem
+		if err := json.Unmarshal(elem, &item); err != nil {
+			var typeErr *json.UnmarshalTypeError
+			if errors.As(err, &typeErr) {
+				field, _, _ := strings.Cut(typeErr.Field, ".")
+				if want, ok := listItemFieldTypes[field]; ok {
+					return nil, fmt.Errorf("items[%d].%s must be %s", i, field, want)
+				}
+			}
+			return nil, fmt.Errorf("items[%d] is not a valid item: %v", i, err)
+		}
+		items = append(items, item)
+	}
+	return items, nil
+}
+
+// listTagsArg reads the optional tags argument of list_item_add,
+// list_item_update, and list_item_search: an array of strings. Absent or null
+// means no tags. A malformed value is an error that names what is wrong.
+func listTagsArg(args map[string]any) ([]string, error) {
+	raw, ok := args["tags"]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return nil, fmt.Errorf("tags must be an array of strings")
+	}
+	var elems []json.RawMessage
+	if err := json.Unmarshal(data, &elems); err != nil {
+		return nil, fmt.Errorf("tags must be an array of strings")
+	}
+	tags := make([]string, 0, len(elems))
+	for i, elem := range elems {
+		var tag *string
+		if err := json.Unmarshal(elem, &tag); err != nil || tag == nil {
+			return nil, fmt.Errorf("tags[%d] must be a string", i)
+		}
+		tags = append(tags, *tag)
+	}
+	return tags, nil
 }
 
 func (p *Provider) handleListDelete(call *toolspec.ToolCall) (*toolspec.Result, error) {
@@ -260,13 +335,9 @@ func (p *Provider) handleListItemAdd(call *toolspec.ToolCall) (*toolspec.Result,
 		return nil, fmt.Errorf("%s", "content parameter is required")
 	}
 
-	// Parse tags
-	var tags []string
-	args := call.Args
-	if val, ok := args["tags"]; ok {
-		if tagsData, err := json.Marshal(val); err == nil {
-			_ = json.Unmarshal(tagsData, &tags)
-		}
+	tags, err := listTagsArg(call.Args)
+	if err != nil {
+		return &toolspec.Result{ForLLM: err.Error(), IsError: true}, nil
 	}
 
 	item := &global.ListItem{
@@ -333,27 +404,12 @@ func (p *Provider) handleListItemUpdate(call *toolspec.ToolCall) (*toolspec.Resu
 		}
 	}
 
-	// Parse tags
-	var tags []string
-	clearTags := false
-	if val, ok := args["tags"]; ok {
-		if tagsData, err := json.Marshal(val); err == nil {
-			_ = json.Unmarshal(tagsData, &tags)
-		}
+	tags, err := listTagsArg(args)
+	if err != nil {
+		return &toolspec.Result{ForLLM: err.Error(), IsError: true}, nil
 	}
-	if val, ok := args["clear_tags"]; ok {
-		if b, ok := val.(bool); ok {
-			clearTags = b
-		}
-	}
-
-	// Parse complete field (optional boolean pointer)
-	var complete *bool
-	if val, ok := args["complete"]; ok {
-		if b, ok := val.(bool); ok {
-			complete = &b
-		}
-	}
+	clearTags := parseBool(args, "clear_tags", false)
+	complete := optionalBool(args, "complete")
 
 	if err := p.lists.UpdateItem(source, project, playbook, listName, itemID, title, content, sourceDoc, section, tags, clearTags, complete); err != nil {
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
@@ -452,7 +508,7 @@ func (p *Provider) handleListItemGet(call *toolspec.ToolCall) (*toolspec.Result,
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
 
-	return createJSONResult(item)
+	return createUntrustedJSONResult(global.SourceList, item)
 }
 
 func (p *Provider) handleListItemSearch(call *toolspec.ToolCall) (*toolspec.Result, error) {
@@ -463,7 +519,7 @@ func (p *Provider) handleListItemSearch(call *toolspec.ToolCall) (*toolspec.Resu
 	query := parseString(call.Args, "query", "")
 	sourceDoc := parseString(call.Args, "source_doc", "")
 	section := parseString(call.Args, "section", "")
-	completeFilter := parseString(call.Args, "complete", "")
+	completeFilter := completeFilterArg(call.Args)
 	offset := int(parseFloat64(call.Args, "offset", 0))
 	limit := int(parseFloat64(call.Args, "limit", 0))
 
@@ -473,13 +529,9 @@ func (p *Provider) handleListItemSearch(call *toolspec.ToolCall) (*toolspec.Resu
 		return nil, fmt.Errorf("%s", "list parameter is required")
 	}
 
-	// Parse tags
-	var tags []string
-	args := call.Args
-	if val, ok := args["tags"]; ok {
-		if tagsData, err := json.Marshal(val); err == nil {
-			_ = json.Unmarshal(tagsData, &tags)
-		}
+	tags, err := listTagsArg(call.Args)
+	if err != nil {
+		return &toolspec.Result{ForLLM: err.Error(), IsError: true}, nil
 	}
 
 	result, err := p.lists.SearchItems(source, project, playbook, listName, query, sourceDoc, section, tags, completeFilter, offset, limit)
@@ -487,7 +539,7 @@ func (p *Provider) handleListItemSearch(call *toolspec.ToolCall) (*toolspec.Resu
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
 
-	return createJSONResult(result)
+	return createUntrustedJSONResult(global.SourceList, result)
 }
 
 // List Task Creation Handler

@@ -324,7 +324,8 @@ func (s *Service) ListTaskSets(project, pathPrefix string) (*TaskSetListResult, 
 	}, nil
 }
 
-// UpdateTaskSet updates task set metadata
+// UpdateTaskSet updates task set metadata. Within limits, only the non-zero
+// fields are applied; a zero field keeps the stored value.
 func (s *Service) UpdateTaskSet(project, path string, title, description *string, templates *global.DefaultTemplates, parallel *bool, limits *global.Limits, skipValidation *bool, callbackURL *string) (*global.TaskSet, error) {
 	if err := validatePath(path); err != nil {
 		return nil, fmt.Errorf("invalid path: %w", err)
@@ -366,7 +367,15 @@ func (s *Service) UpdateTaskSet(project, path string, title, description *string
 		}
 
 		if limits != nil {
-			taskSet.Limits = *limits
+			if limits.MaxRetries > 0 {
+				taskSet.Limits.MaxRetries = limits.MaxRetries
+			}
+			if limits.MaxWorker > 0 {
+				taskSet.Limits.MaxWorker = limits.MaxWorker
+			}
+			if limits.MaxQA > 0 {
+				taskSet.Limits.MaxQA = limits.MaxQA
+			}
 		}
 
 		if skipValidation != nil {
@@ -986,6 +995,9 @@ func (s *Service) ResetTaskSet(project, path, mode string, deleteResults bool) (
 				if err := os.Remove(errorFile); err != nil && !os.IsNotExist(err) {
 					s.logger.Warnf("Failed to delete error file %s: %v", errorFile, err)
 				}
+				// And temporary files a crash left beside the result (not
+				// one a live writer may still be writing)
+				global.RemoveStaleTemps(resultFile)
 			}
 		}
 

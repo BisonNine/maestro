@@ -1080,7 +1080,7 @@ func TestWithReferenceLoader(t *testing.T) {
 
 	r := New(nil, WithReferenceLoader(loader))
 
-	if r.referenceLoader == nil {
+	if r.loaders.Reference == nil {
 		t.Error("expected reference loader to be set")
 	}
 }

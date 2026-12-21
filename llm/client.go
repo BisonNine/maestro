@@ -311,10 +311,10 @@ func (s *Service) loadContextContent(contextKeys []string) (string, error) {
 }
 
 // Dispatch dispatches work to an LLM
-// Dispatch satisfies the Dispatcher interface. The Service manages the command
-// LLM's process lifecycle itself (see callCommandLLM), so ctx is accepted for
-// interface parity but not used to cancel the subprocess.
-func (s *Service) Dispatch(_ context.Context, req *DispatchRequest) (*DispatchResult, error) {
+// Dispatch satisfies the Dispatcher interface. Cancelling ctx kills the command
+// LLM's process (with its children, see callCommandLLM) and returns ctx's
+// error.
+func (s *Service) Dispatch(ctx context.Context, req *DispatchRequest) (*DispatchResult, error) {
 	// Validate request
 	llm, err := s.validateRequest(req)
 	if err != nil {
@@ -336,7 +336,7 @@ func (s *Service) Dispatch(_ context.Context, req *DispatchRequest) (*DispatchRe
 	}
 
 	// Execute command LLM
-	result, err := s.callCommandLLM(llm, req, contextContent, timeout)
+	result, err := s.callCommandLLM(ctx, llm, req, contextContent, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -404,7 +404,7 @@ func (s *Service) IsRateLimited(result *DispatchResult, llm *config.LLM) bool {
 }
 
 // callCommandLLM executes a command-line LLM
-func (s *Service) callCommandLLM(llm *config.LLM, req *DispatchRequest, contextContent string, timeout int) (*DispatchResult, error) {
+func (s *Service) callCommandLLM(parent context.Context, llm *config.LLM, req *DispatchRequest, contextContent string, timeout int) (*DispatchResult, error) {
 	// Build the full prompt with context
 	var fullPrompt strings.Builder
 	if contextContent != "" {
@@ -444,13 +444,14 @@ func (s *Service) callCommandLLM(llm *config.LLM, req *DispatchRequest, contextC
 
 	s.logger.Debugf("Executing command: %s %v (stdin: %v)", llm.Command, args, llm.Stdin)
 
-	// Create context with timeout for deadline tracking.
+	// Create context with timeout for deadline tracking, under the caller's:
+	// cancelling it (a forced task_stop) kills the process as a timeout does.
 	// We do NOT pass this ctx to exec.CommandContext because exec.CommandContext
 	// only sends SIGKILL to the direct child process on timeout. If the child
 	// spawned grandchildren (e.g., MCP client subprocesses), those grandchildren
 	// keep stdout/stderr pipes open and cmd.Wait() blocks forever waiting for EOF.
 	// Instead, we manage the process lifecycle manually below.
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
+	ctx, cancel := context.WithTimeout(parent, time.Duration(timeout)*time.Second)
 	defer cancel()
 
 	// Use exec.Command (not exec.CommandContext) so we fully control process lifecycle.
@@ -550,6 +551,11 @@ func (s *Service) callCommandLLM(llm *config.LLM, req *DispatchRequest, contextC
 
 	// Check for infrastructure failures (command couldn't execute at all)
 	if err != nil {
+		// Cancelled by the caller: not the model's failure.
+		if parent.Err() != nil {
+			s.logger.Infof("LLM command cancelled by the caller")
+			return nil, fmt.Errorf("command cancelled: %w", parent.Err())
+		}
 		// Timeout is an infrastructure failure
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			s.logger.Errorf("LLM command timed out after %d seconds", timeout)

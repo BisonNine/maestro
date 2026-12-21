@@ -8,10 +8,12 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,7 +43,6 @@ type Runner struct {
 	llm         llm.Dispatcher
 	tasks       *tasks.Service
 	projects    *projects.Service
-	reporter    *reporting.Reporter
 	validator   *templates.Validator
 	rateLimiter *RateLimiter
 	// hostDispatched is true when the LLM dispatcher is injected by an embedding
@@ -62,7 +63,7 @@ type Runner struct {
 // Recovery mode is entered when an LLM returns a non-zero exit code or rate limit is detected.
 type recoveryState struct {
 	inRecovery    bool        // whether we're currently in recovery mode
-	enteredAt     time.Time   // when recovery mode was entered
+	enteredAt     time.Time   // when recovery mode was entered, or the last probe failed
 	scheduleIndex int         // current index in test_schedule_seconds
 	llmID         string      // which LLM triggered recovery
 	llmConfig     *config.LLM // LLM config for rate limit patterns
@@ -110,7 +111,7 @@ func (rs *recoveryState) advanceSchedule() {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	rs.scheduleIndex++
-	rs.enteredAt = time.Now() // reset timer for next interval
+	rs.enteredAt = time.Now() // restarts the time shouldAbort measures
 }
 
 // getWaitDuration returns how long to wait before the next probe
@@ -132,7 +133,11 @@ func (rs *recoveryState) getWaitDuration() time.Duration {
 	return time.Duration(schedule[idx]) * time.Second
 }
 
-// shouldAbort returns true if we've exceeded the abort timeout
+// shouldAbort reports whether more than abort_after_seconds (default 12
+// hours) have passed since recovery mode was entered or since the last failed
+// probe (advanceSchedule restarts the time). It is checked before each probe
+// wait, so in practice it fires only at the first wait after entering
+// recovery mode; it is not a limit on the total time in recovery.
 func (rs *recoveryState) shouldAbort() bool {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
@@ -178,15 +183,16 @@ type runBudget struct {
 	bufferPct float64
 }
 
-// newRunBudget calculates an LLM call budget based on tasks and limits
+// newRunBudget calculates an LLM call budget based on tasks and the limits
+// of each task's task set (limitsOf).
 // Formula per task: maxWorker + maxQA (QA calls include revision cycle)
 // Then add a buffer percentage (default 10%)
-func (r *Runner) newRunBudget(tasks []*global.Task, limits global.Limits, bufferPct float64) *runBudget {
-	// Apply defaults if limits are zero
-	limits = limits.WithDefaults()
-
+func (r *Runner) newRunBudget(tasks []*global.Task, limitsOf func(*global.Task) global.Limits, bufferPct float64) *runBudget {
 	var totalCalls int64
 	for _, task := range tasks {
+		// Apply defaults if limits are zero
+		limits := limitsOf(task).WithDefaults()
+
 		// Work phase: up to MaxWorker calls
 		taskCalls := int64(limits.MaxWorker)
 
@@ -313,29 +319,6 @@ func IsSchemaValidationError(err error) (*SchemaValidationError, bool) {
 func New(cfg *config.Config, logger *logging.Logger, lib *library.Service, playbooksSvc *playbooks.Service, refSvc *reference.Service, llmSvc llm.Dispatcher, tasksSvc *tasks.Service, projectsSvc *projects.Service) *Runner {
 	runnerConfig := cfg.Runner()
 
-	// Create content loaders for report template loading
-	// Playbook loader: parses "playbook-name/path/to/file" format
-	playbookLoader := reporting.ContentLoaderFunc(func(path string) (string, error) {
-		parts := strings.SplitN(path, "/", 2)
-		if len(parts) < 2 {
-			return "", fmt.Errorf("invalid playbook path: %s (expected playbook-name/path)", path)
-		}
-		item, err := playbooksSvc.GetFile(parts[0], parts[1], 0, 0)
-		if err != nil {
-			return "", err
-		}
-		return item.Content, nil
-	})
-
-	// Reference loader
-	referenceLoader := reporting.ContentLoaderFunc(func(path string) (string, error) {
-		item, err := refSvc.Get(path, 0, 0)
-		if err != nil {
-			return "", err
-		}
-		return item.Content, nil
-	})
-
 	return &Runner{
 		config:      cfg,
 		logger:      logger,
@@ -345,7 +328,6 @@ func New(cfg *config.Config, logger *logging.Logger, lib *library.Service, playb
 		llm:         llmSvc,
 		tasks:       tasksSvc,
 		projects:    projectsSvc,
-		reporter:    reporting.New(logger, reporting.WithPlaybookLoader(playbookLoader), reporting.WithReferenceLoader(referenceLoader), reporting.WithFileModes(cfg.DirMode(), cfg.FileMode())),
 		validator:   templates.New(logger),
 		rateLimiter: NewRateLimiter(runnerConfig.RateLimit.MaxRequests, runnerConfig.RateLimit.PeriodSeconds),
 	}
@@ -645,6 +627,26 @@ func (r *Runner) collectUniqueLLMs(tasks []*global.Task) []string {
 	return llms
 }
 
+// resumeTaskHistory makes the history on file the task's history in memory,
+// for a task re-entering with its work already done. The file is the source
+// of truth: entries this process holds from before the file's last entry are
+// dropped (another process wrote the file since, and its file includes what
+// it needs), while entries recorded after it, which this process has not
+// written yet (a QA attempt that was not saved to the result file), are kept.
+func (r *Runner) resumeTaskHistory(taskUUID string, onFile []global.Message) {
+	history := append([]global.Message(nil), onFile...)
+	var last time.Time
+	if n := len(onFile); n > 0 {
+		last = onFile[n-1].Timestamp
+	}
+	for _, m := range r.getTaskHistory(taskUUID) {
+		if m.Timestamp.After(last) {
+			history = append(history, m)
+		}
+	}
+	r.taskHistory.Store(taskUUID, history)
+}
+
 // getTaskHistory retrieves accumulated history for a task
 func (r *Runner) getTaskHistory(taskUUID string) []global.Message {
 	if existing, ok := r.taskHistory.Load(taskUUID); ok {
@@ -663,6 +665,9 @@ type TaskStatusResult struct {
 	Failed        int              `json:"failed"`
 	RunInProgress bool             `json:"run_in_progress"`
 	Tasks         []TaskStatusInfo `json:"tasks"`
+	// Runs are the project's runs and dispatches in progress or interrupted
+	// (omitted when there are none).
+	Runs []RunStatusInfo `json:"runs,omitempty"`
 }
 
 // TaskStatusInfo represents basic task information for status checking
@@ -718,9 +723,15 @@ func (r *Runner) GetTaskStatus(project, path, taskType string) (*TaskStatusResul
 		}
 	}
 
-	// Check if a run is in progress
+	// Check if a run is in progress: in this runner, or in any process
+	// sharing the directory (a live run record), as task_run checks.
+	runs, err := r.scanRunRecords(project)
+	if err != nil {
+		return nil, err
+	}
 	_, runInProgress := r.runningProjects.Load(project)
-	result.RunInProgress = runInProgress
+	result.RunInProgress = runInProgress || liveRunIn(runs, "")
+	result.Runs = runStatuses(runs, path)
 
 	return result, nil
 }
@@ -778,23 +789,46 @@ func (r *Runner) Run(ctx context.Context, req *global.RunRequest, notify Complet
 		}
 	}
 
-	// Check if a run is already in progress
-	_, alreadyRunning := r.runningProjects.LoadOrStore(req.Project, true)
-	if alreadyRunning {
-		return &global.RunResult{
-			Project:    req.Project,
-			Path:       req.Path,
-			TasksFound: 0,
-			Message:    fmt.Sprintf("a run is already in progress for project: %s", req.Project),
-		}, nil
+	// Check if a run is already in progress: in this runner, then in any
+	// process sharing the directory (a live run record).
+	alreadyRunning := &global.RunResult{
+		Project:    req.Project,
+		Path:       req.Path,
+		TasksFound: 0,
+		Message:    fmt.Sprintf("a run is already in progress for project: %s", req.Project),
 	}
-
-	// List task sets at path (empty means all)
-	taskSetList, err := r.tasks.ListTaskSets(req.Project, req.Path)
+	if _, inThisRunner := r.runningProjects.LoadOrStore(req.Project, true); inThisRunner {
+		return alreadyRunning, nil
+	}
+	run, start, err := r.startRun(RunRecord{
+		Kind:            global.RunKindRun,
+		Project:         req.Project,
+		Path:            req.Path,
+		Type:            req.Type,
+		Parallel:        req.Parallel,
+		Billing:         billing.explicit,
+		HostBilling:     billing.host,
+		Target:          req.Target,
+		ConfirmDelivery: req.ConfirmDelivery,
+	})
 	if err != nil {
 		r.runningProjects.Delete(req.Project)
-		return nil, fmt.Errorf("failed to list task sets: %w", err)
+		if errors.Is(err, errRunInProgress) {
+			return alreadyRunning, nil
+		}
+		return nil, fmt.Errorf("failed to start run: %w", err)
 	}
+	// Every return before the run's goroutine starts ends the run here.
+	launched := false
+	defer func() {
+		if !launched {
+			run.finish()
+			r.runningProjects.Delete(req.Project)
+		}
+	}()
+
+	// The task sets at path (empty means all), listed by startRun.
+	taskSetList := start.taskSets
 
 	// Validate templates for task sets where SkipValidation=false
 	var templateErrors []string
@@ -808,30 +842,20 @@ func (r *Runner) Run(ctx context.Context, req *global.RunRequest, notify Complet
 		}
 	}
 	if len(templateErrors) > 0 {
-		r.runningProjects.Delete(req.Project)
 		return nil, fmt.Errorf("template validation failed:\n  - %s", strings.Join(templateErrors, "\n  - "))
 	}
 
-	// Collect eligible tasks from all task sets
-	var eligibleTasks []*global.Task
-	taskSetPaths := make(map[string]string) // map task UUID to task set path
+	// Collect eligible tasks from all task sets, and the task sets they are
+	// in, leaving out those of dispatches in progress: they are running.
+	taskSetList = withoutTaskSets(taskSetList, start.busySets)
+	eligibleTasks, runTaskSets := collectEligible(taskSetList, req.Type)
 
-	for _, taskSet := range taskSetList.TaskSets {
-		for i := range taskSet.Tasks {
-			task := &taskSet.Tasks[i]
-
-			// Check if eligible (waiting or retry status)
-			if task.Work.Status != global.ExecutionStatusWaiting && task.Work.Status != global.ExecutionStatusRetry {
-				continue
-			}
-
-			// Apply type filter if provided
-			if req.Type != "" && task.Type != req.Type {
-				continue
-			}
-
-			eligibleTasks = append(eligibleTasks, task)
-			taskSetPaths[task.UUID] = taskSet.Path
+	// The run reports on its own task sets and on those of the interrupted
+	// runs it replaces.
+	callbackSets := runTaskSets
+	for _, path := range inheritedSets(start.covered) {
+		if !slices.Contains(callbackSets, path) {
+			callbackSets = append(callbackSets, path)
 		}
 	}
 
@@ -842,11 +866,29 @@ func (r *Runner) Run(ctx context.Context, req *global.RunRequest, notify Complet
 		TasksFound: len(eligibleTasks),
 	}
 
-	// If no tasks found, release lock and return
-	if len(eligibleTasks) == 0 {
-		r.runningProjects.Delete(req.Project)
+	// Take over the interrupted runs it covers: their task sets first, then
+	// their records, so that nothing they owed is lost if this process stops
+	// in between.
+	supersedes := make([]string, 0, len(start.covered))
+	for _, rec := range start.covered {
+		supersedes = append(supersedes, rec.ID)
+	}
+	if len(callbackSets) > 0 || len(supersedes) > 0 {
+		if err := run.commitTaskSets(callbackSets, supersedes); err != nil {
+			return nil, fmt.Errorf("failed to start run: %w", err)
+		}
+		r.takeOver(run, supersedes)
+	}
+
+	// If no tasks found and nothing is owed, release lock and return
+	if len(callbackSets) == 0 {
 		result.Message = "no eligible tasks found"
 		return result, nil
+	}
+	if len(eligibleTasks) == 0 {
+		result.Message = "no eligible tasks found; reporting on the interrupted run it replaces"
+	} else {
+		result.Message = fmt.Sprintf("%d tasks queued for execution", len(eligibleTasks))
 	}
 
 	// Prepare execution parameters. The run outlives the tool call, so detach
@@ -854,23 +896,27 @@ func (r *Runner) Run(ctx context.Context, req *global.RunRequest, notify Complet
 	// response is returned) while keeping its values: a host dispatcher relies on
 	// them for orchestration state such as sub-agent recursion depth.
 	execParams := &runExecutionParams{
-		ctx:           withRunBilling(detachContext(ctx), billing),
+		ctx:           withActiveRun(withRunBilling(detachContext(ctx), billing), run),
 		req:           req,
 		taskSetList:   taskSetList,
 		eligibleTasks: eligibleTasks,
 		result:        result,
 		notify:        notify,
+		callbackSets:  callbackSets,
 	}
 
 	// Async execution - return immediately. The goroutine keeps updating result
 	// (TasksExecuted and friends), so the caller gets a snapshot taken before it
 	// starts rather than a pointer it would read while the run writes to it.
-	result.Message = fmt.Sprintf("%d tasks queued for execution", len(eligibleTasks))
 	snapshot := *result
 	r.activeRuns.Add(1)
+	launched = true
 	go func() {
 		defer r.activeRuns.Done()
 		defer r.runningProjects.Delete(req.Project)
+		// Runs first: the record is gone before the project is free again.
+		defer run.end()
+		defer r.takeOverAtEnd(run)
 		r.executeRun(execParams)
 	}()
 
@@ -885,27 +931,139 @@ type runExecutionParams struct {
 	eligibleTasks []*global.Task
 	result        *global.RunResult
 	notify        CompletionSink // host completion sink; nil ⇒ no callback
+	callbackSets  []string       // task sets owed a completion callback
 }
 
-// executeRun performs the actual task execution (shared between sync and async modes)
+// revisionSaved reports whether the result history shows work saved after
+// the response of the task's last QA call (qaInvocations): the revision that
+// call asked for has been saved. A file whose last QA response is an earlier
+// call's has not caught up with the task, and proves nothing.
+func revisionSaved(history []global.Message, qaInvocations int) bool {
+	lastQA, lastWork := -1, -1
+	for i, m := range history {
+		if m.Type != "response" {
+			continue
+		}
+		switch m.Role {
+		case "qa":
+			lastQA = i
+		case "worker":
+			lastWork = i
+		}
+	}
+	return lastQA >= 0 && history[lastQA].Invocation == qaInvocations && lastWork > lastQA
+}
+
+// withoutTaskSets returns list without the task sets at the paths in skip.
+func withoutTaskSets(list *tasks.TaskSetListResult, skip []string) *tasks.TaskSetListResult {
+	if len(skip) == 0 {
+		return list
+	}
+	out := &tasks.TaskSetListResult{}
+	for _, ts := range list.TaskSets {
+		if !slices.Contains(skip, ts.Path) {
+			out.TaskSets = append(out.TaskSets, ts)
+		}
+	}
+	out.Total = len(out.TaskSets)
+	return out
+}
+
+// collectEligible returns the tasks of taskSetList that a run executes
+// (waiting or retry, of taskType if set) and the task sets they are in.
+func collectEligible(taskSetList *tasks.TaskSetListResult, taskType string) ([]*global.Task, []string) {
+	var eligible []*global.Task
+	var sets []string
+	for _, taskSet := range taskSetList.TaskSets {
+		for i := range taskSet.Tasks {
+			task := &taskSet.Tasks[i]
+			if task.Work.Status != global.ExecutionStatusWaiting && task.Work.Status != global.ExecutionStatusRetry {
+				continue
+			}
+			if taskType != "" && task.Type != taskType {
+				continue
+			}
+			eligible = append(eligible, task)
+			if n := len(sets); n == 0 || sets[n-1] != taskSet.Path {
+				sets = append(sets, taskSet.Path)
+			}
+		}
+	}
+	return eligible, sets
+}
+
+// executeRun performs the actual task execution, then reports: the report
+// (for task sets that are validated) and a completion callback for every task
+// set the run owes one. Every way the execution ends comes back here for the
+// callbacks. A resumed run whose tasks had all finished before the
+// interruption has no eligible tasks, and only reports.
 func (r *Runner) executeRun(params *runExecutionParams) {
-	// Get limits from first task set or use config defaults
-	var limits global.Limits
-	if len(params.taskSetList.TaskSets) > 0 {
-		limits = params.taskSetList.TaskSets[0].Limits
+	// task_stop may stop the run from now on (watchStop); a forced stop
+	// cancels ctx, which aborts the model calls out.
+	ar := activeRunFrom(params.ctx)
+	ctx, cancel := context.WithCancel(params.ctx)
+	defer cancel()
+	params.ctx = ctx
+	ar.watchStop(cancel)
+
+	var notice completionNotice
+	if len(params.eligibleTasks) > 0 && !ar.stopRequested() {
+		notice = r.executeEligible(params)
 	}
-	if limits.MaxWorker == 0 && limits.MaxQA == 0 {
-		// Fall back to config limits
-		limits = r.config.Runner().Limits
+	if ar.endWork() {
+		r.giveBackAborted(params.req.Project, ar)
+		rec := ar.record()
+		r.logToProject(params.req.Project, fmt.Sprintf("Run %s stopped by task_stop: tasks not finished stay waiting; %s.", shortRunID(rec.ID), continueHint(&rec)))
+		if notice.code != callbackErrorPreflight {
+			notice = stopNotice()
+		}
 	}
-	limits = limits.WithDefaults()
+
+	// Determine if any taskset requires report generation (has SkipValidation=false)
+	needsReport := false
+	for _, ts := range params.taskSetList.TaskSets {
+		if !ts.SkipValidation {
+			needsReport = true
+			break
+		}
+	}
+
+	// Auto-generate report only for tasksets with SkipValidation=false, and
+	// not when the run never started its tasks.
+	if needsReport && notice.code != callbackErrorPreflight {
+		if _, err := r.generateAndSaveReport(params.req.Project, params.req.Path); err != nil {
+			r.logger.Errorf("Failed to generate report for project %s: %v", params.req.Project, err)
+		}
+	}
+
+	// Fire a completion callback for every taskset the run owes one: those
+	// that had an eligible task when the run started (not historical task sets
+	// that happen to share the path prefix, such as old dispatch/*), and those
+	// of the interrupted runs it took over.
+	r.deliverCompletions(params.req.Project, activeRunFrom(params.ctx), params.callbackSets, params.notify, notice)
+}
+
+// executeEligible runs the eligible tasks of a run: budget, pre-flight check,
+// then the tasks, sequentially or in parallel. A failed pre-flight check is
+// returned as the notice for the completion callbacks.
+func (r *Runner) executeEligible(params *runExecutionParams) completionNotice {
+	// Each task uses the limits of its own task set.
+	limits := r.newTaskSetLimits(params.req.Project, params.taskSetList)
+	setOf := make(map[string]string, len(params.eligibleTasks))
+	for _, ts := range params.taskSetList.TaskSets {
+		for _, task := range ts.Tasks {
+			setOf[task.UUID] = ts.Path
+		}
+	}
+	limitsOf := func(task *global.Task) global.Limits { return limits.forSet(setOf[task.UUID]) }
 
 	// Calculate LLM call budget to prevent runaway costs
-	budget := r.newRunBudget(params.eligibleTasks, limits, 0.10)
-	r.logger.Infof("Starting run for project %s: %d eligible tasks, LLM budget: %d calls (limits: worker=%d, qa=%d)",
-		params.req.Project, len(params.eligibleTasks), budget.maxCalls, limits.MaxWorker, limits.MaxQA)
-	r.logToProject(params.req.Project, fmt.Sprintf("Run started: %d eligible tasks, LLM call budget: %d (limits: worker=%d, qa=%d)",
-		len(params.eligibleTasks), budget.maxCalls, limits.MaxWorker, limits.MaxQA))
+	budget := r.newRunBudget(params.eligibleTasks, limitsOf, 0.10)
+	described := limits.describe(params.eligibleTasks, setOf)
+	r.logger.Infof("Starting run for project %s: %d eligible tasks, LLM budget: %d calls (%s)",
+		params.req.Project, len(params.eligibleTasks), budget.maxCalls, described)
+	r.logToProject(params.req.Project, fmt.Sprintf("Run started: %d eligible tasks, LLM call budget: %d (%s)",
+		len(params.eligibleTasks), budget.maxCalls, described))
 
 	// Pre-flight LLM check: test all LLMs that will be used
 	llmsToTest := r.collectUniqueLLMs(params.eligibleTasks)
@@ -916,14 +1074,16 @@ func (r *Runner) executeRun(params *runExecutionParams) {
 		for _, llmID := range llmsToTest {
 			available, err := r.llm.TestLLM(llmID)
 			if err != nil {
-				r.logger.Errorf("Pre-flight check failed for %s: %v", llmID, err)
-				r.logToProject(params.req.Project, fmt.Sprintf("Pre-flight check failed for %s: %v", llmID, err))
-				return
+				msg := fmt.Sprintf("Pre-flight check failed for %s: %v", llmID, err)
+				r.logger.Errorf("%s", msg)
+				r.logToProject(params.req.Project, msg)
+				return completionNotice{code: callbackErrorPreflight, message: msg}
 			}
 			if !available {
+				msg := fmt.Sprintf("Pre-flight check: LLM %s is not available (possibly rate limited)", llmID)
 				r.logger.Errorf("Pre-flight check: LLM %s is not available", llmID)
-				r.logToProject(params.req.Project, fmt.Sprintf("Pre-flight check: LLM %s is not available (possibly rate limited)", llmID))
-				return
+				r.logToProject(params.req.Project, msg)
+				return completionNotice{code: callbackErrorPreflight, message: msg}
 			}
 			r.logger.Infof("Pre-flight check: %s OK", llmID)
 		}
@@ -950,65 +1110,27 @@ func (r *Runner) executeRun(params *runExecutionParams) {
 	if runParallel {
 		// Get max concurrency from config
 		maxConcurrent := r.config.Runner().MaxConcurrent
-		r.runParallel(params.ctx, params.req.Project, params.req.Path, params.eligibleTasks, params.result, maxConcurrent, budget, limits)
+		r.runParallel(params.ctx, params.req.Project, params.req.Path, params.req.Type, params.eligibleTasks, params.result, maxConcurrent, budget, limits)
 	} else {
-		r.runSequential(params.ctx, params.req.Project, params.req.Path, params.eligibleTasks, params.result, budget, limits)
+		r.runSequential(params.ctx, params.req.Project, params.req.Path, params.req.Type, params.eligibleTasks, params.result, budget, limits)
 	}
 
 	// Log budget usage
 	r.logger.Infof("Run completed for project %s: executed=%d, succeeded=%d, failed=%d, skipped=%d, LLM calls: %d/%d",
 		params.req.Project, params.result.TasksExecuted, params.result.TasksSucceeded, params.result.TasksFailed, params.result.TasksSkipped,
 		budget.used(), budget.maxCalls)
-	completionMsg := fmt.Sprintf("Run completed: executed=%d, succeeded=%d, failed=%d, skipped=%d, LLM calls: %d/%d",
-		params.result.TasksExecuted, params.result.TasksSucceeded, params.result.TasksFailed, params.result.TasksSkipped,
+	ended := "completed"
+	if stopRequested(params.ctx) {
+		ended = "stopped"
+	}
+	completionMsg := fmt.Sprintf("Run %s: executed=%d, succeeded=%d, failed=%d, skipped=%d, LLM calls: %d/%d",
+		ended, params.result.TasksExecuted, params.result.TasksSucceeded, params.result.TasksFailed, params.result.TasksSkipped,
 		budget.used(), budget.maxCalls)
 	if budget.exceeded {
 		completionMsg += " [BUDGET EXCEEDED - some tasks skipped]"
 	}
 	r.logToProject(params.req.Project, completionMsg)
-
-	// Determine if any taskset requires report generation (has SkipValidation=false)
-	needsReport := false
-	for _, ts := range params.taskSetList.TaskSets {
-		if !ts.SkipValidation {
-			needsReport = true
-			break
-		}
-	}
-
-	// Auto-generate report only for tasksets with SkipValidation=false
-	if needsReport {
-		if _, err := r.generateAndSaveReport(params.req.Project, params.req.Path); err != nil {
-			r.logger.Errorf("Failed to generate report for project %s: %v", params.req.Project, err)
-		}
-	}
-
-	// Build the set of taskset paths that had at least one eligible task in this run.
-	// params.eligibleTasks holds only tasks that were waiting/retry at run-start, so
-	// cross-referencing here limits callbacks to tasksets actually touched by this run
-	// and prevents re-firing stale callbacks on historical tasksets (e.g. old dispatch/*)
-	// that happen to share the same path prefix.
-	eligibleUUIDs := make(map[string]bool, len(params.eligibleTasks))
-	for _, task := range params.eligibleTasks {
-		eligibleUUIDs[task.UUID] = true
-	}
-	executedTaskSetPaths := make(map[string]bool)
-	for _, ts := range params.taskSetList.TaskSets {
-		for _, task := range ts.Tasks {
-			if eligibleUUIDs[task.UUID] {
-				executedTaskSetPaths[ts.Path] = true
-				break
-			}
-		}
-	}
-
-	// Fire a completion callback for every taskset that was part of this run.
-	// Delivery is via the injected sink (sendCallback no-ops when none is set).
-	for _, ts := range params.taskSetList.TaskSets {
-		if executedTaskSetPaths[ts.Path] {
-			r.sendCallback(params.req.Project, ts, params.notify)
-		}
-	}
+	return completionNotice{}
 }
 
 // Wait blocks until all active runs complete. Used for graceful shutdown.
@@ -1026,32 +1148,36 @@ func (r *Runner) IsRunning() bool {
 	return running
 }
 
-// getTasksNeedingRetry returns tasks that are in waiting or retry status and need re-processing.
-// This is used to find tasks that failed schema validation and were set back to waiting.
-func (r *Runner) getTasksNeedingRetry(project, path string) []*global.Task {
+// getTasksNeedingRetry returns the tasks a later round of the run executes:
+// those under path, of taskType if set, in waiting or retry status, chosen as
+// round 1 chose them (collectEligible). In a recorded run (ctx carries its
+// record) only the run's own task sets count: a task set under the path that
+// the run did not take, such as one of a dispatch in progress, is not the
+// run's to execute.
+func (r *Runner) getTasksNeedingRetry(ctx context.Context, project, path, taskType string) []*global.Task {
 	taskSetList, err := r.tasks.ListTaskSets(project, path)
 	if err != nil {
 		r.logger.Warnf("Failed to list task sets for retry check: %v", err)
 		return nil
 	}
-
-	var tasksNeedingRetry []*global.Task
-	for _, taskSet := range taskSetList.TaskSets {
-		for i := range taskSet.Tasks {
-			task := &taskSet.Tasks[i]
-			if task.Work.Status == global.ExecutionStatusWaiting || task.Work.Status == global.ExecutionStatusRetry {
-				tasksNeedingRetry = append(tasksNeedingRetry, task)
+	if ar := activeRunFrom(ctx); ar != nil {
+		own := ar.record().TaskSets
+		ownList := &tasks.TaskSetListResult{}
+		for _, ts := range taskSetList.TaskSets {
+			if slices.Contains(own, ts.Path) {
+				ownList.TaskSets = append(ownList.TaskSets, ts)
 			}
 		}
+		taskSetList = ownList
 	}
-
+	tasksNeedingRetry, _ := collectEligible(taskSetList, taskType)
 	return tasksNeedingRetry
 }
 
 // runSequential executes tasks one at a time.
 // In sequential mode, tasks are assumed to be dependent on previous tasks completing.
 // If a task is not done (failed, waiting, etc.), the pass ends and we move to the next round.
-func (r *Runner) runSequential(ctx context.Context, project, path string, tasks []*global.Task, result *global.RunResult, budget *runBudget, limits global.Limits) {
+func (r *Runner) runSequential(ctx context.Context, project, path, taskType string, tasks []*global.Task, result *global.RunResult, budget *runBudget, limits *taskSetLimits) {
 	maxRounds := r.config.Runner().MaxRounds
 	runnerConfig := r.config.Runner()
 	roundDelay := time.Duration(runnerConfig.RoundDelaySeconds) * time.Second
@@ -1059,12 +1185,17 @@ func (r *Runner) runSequential(ctx context.Context, project, path string, tasks 
 
 	// Process tasks in rounds until no more need processing
 	for round := 1; round <= maxRounds; round++ {
+		if stopRequested(ctx) {
+			return
+		}
 		// Apply round delay before second and subsequent rounds
 		if round > 1 && roundDelay > 0 {
 			r.logger.Infof("Round delay: waiting %v before starting round %d", roundDelay, round)
 			r.logToProject(project, fmt.Sprintf("Round delay: waiting %v before round %d", roundDelay, round))
 			select {
 			case <-ctx.Done():
+				return
+			case <-stopChan(ctx):
 				return
 			case <-time.After(roundDelay):
 			}
@@ -1077,7 +1208,7 @@ func (r *Runner) runSequential(ctx context.Context, project, path string, tasks 
 			tasksToProcess = tasks
 		} else {
 			// Subsequent rounds re-fetch tasks in waiting status
-			tasksToProcess = r.getTasksNeedingRetry(project, path)
+			tasksToProcess = r.getTasksNeedingRetry(ctx, project, path, taskType)
 			if len(tasksToProcess) == 0 {
 				break // No more tasks need processing
 			}
@@ -1088,10 +1219,8 @@ func (r *Runner) runSequential(ctx context.Context, project, path string, tasks 
 		passComplete := true // assume we'll complete the pass unless a task isn't done
 
 		for _, task := range tasksToProcess {
-			select {
-			case <-ctx.Done():
+			if ctx.Err() != nil || stopRequested(ctx) {
 				return
-			default:
 			}
 
 			// Check if we should abort due to recovery timeout
@@ -1128,7 +1257,7 @@ func (r *Runner) runSequential(ctx context.Context, project, path string, tasks 
 			}
 
 			// Execute the task
-			r.executeTaskWithRecovery(ctx, project, taskSetPath, taskInfo, result, budget, limits, recovery)
+			r.executeTaskWithRecovery(ctx, project, taskSetPath, taskInfo, result, budget, limits.forSet(taskSetPath), recovery)
 
 			// Refresh task status after execution
 			updatedTask, _, err := r.tasks.GetTask(project, task.UUID)
@@ -1147,7 +1276,7 @@ func (r *Runner) runSequential(ctx context.Context, project, path string, tasks 
 
 		// If we completed the pass with all tasks done, we're finished
 		if passComplete {
-			remaining := r.getTasksNeedingRetry(project, path)
+			remaining := r.getTasksNeedingRetry(ctx, project, path, taskType)
 			if len(remaining) == 0 {
 				break // All done!
 			}
@@ -1157,7 +1286,7 @@ func (r *Runner) runSequential(ctx context.Context, project, path string, tasks 
 	// Check if max rounds reached with tasks still waiting
 	// Note: We don't mark tasks as failed here - they remain in waiting status
 	// so a future run can pick them up
-	remainingTasks := r.getTasksNeedingRetry(project, path)
+	remainingTasks := r.getTasksNeedingRetry(ctx, project, path, taskType)
 	if len(remainingTasks) > 0 {
 		r.logger.Warnf("Max rounds (%d) reached with %d task(s) still waiting", maxRounds, len(remainingTasks))
 		r.logToProject(project, fmt.Sprintf("Max rounds (%d) reached with %d task(s) still waiting. Tasks remain in waiting status for future runs.", maxRounds, len(remainingTasks)))
@@ -1167,7 +1296,7 @@ func (r *Runner) runSequential(ctx context.Context, project, path string, tasks 
 // runParallel executes tasks concurrently with a worker pool.
 // In parallel mode, tasks are independent and can run concurrently.
 // If a task fails, other tasks continue. Recovery mode is checked between rounds.
-func (r *Runner) runParallel(ctx context.Context, project, path string, tasks []*global.Task, result *global.RunResult, maxConcurrent int, budget *runBudget, limits global.Limits) {
+func (r *Runner) runParallel(ctx context.Context, project, path, taskType string, tasks []*global.Task, result *global.RunResult, maxConcurrent int, budget *runBudget, limits *taskSetLimits) {
 	var mu sync.Mutex
 	sem := make(chan struct{}, maxConcurrent)
 	maxRounds := r.config.Runner().MaxRounds
@@ -1177,12 +1306,17 @@ func (r *Runner) runParallel(ctx context.Context, project, path string, tasks []
 
 	// Process tasks in rounds until no more need processing
 	for round := 1; round <= maxRounds; round++ {
+		if stopRequested(ctx) {
+			return
+		}
 		// Apply round delay before second and subsequent rounds
 		if round > 1 && roundDelay > 0 {
 			r.logger.Infof("Round delay: waiting %v before starting round %d", roundDelay, round)
 			r.logToProject(project, fmt.Sprintf("Round delay: waiting %v before round %d", roundDelay, round))
 			select {
 			case <-ctx.Done():
+				return
+			case <-stopChan(ctx):
 				return
 			case <-time.After(roundDelay):
 			}
@@ -1210,7 +1344,7 @@ func (r *Runner) runParallel(ctx context.Context, project, path string, tasks []
 			tasksToProcess = tasks
 		} else {
 			// Subsequent rounds re-fetch tasks in waiting status
-			tasksToProcess = r.getTasksNeedingRetry(project, path)
+			tasksToProcess = r.getTasksNeedingRetry(ctx, project, path, taskType)
 			if len(tasksToProcess) == 0 {
 				break // No more tasks need processing
 			}
@@ -1221,11 +1355,9 @@ func (r *Runner) runParallel(ctx context.Context, project, path string, tasks []
 		var wg sync.WaitGroup
 
 		for _, task := range tasksToProcess {
-			select {
-			case <-ctx.Done():
+			if ctx.Err() != nil || stopRequested(ctx) {
 				wg.Wait() // Wait for in-flight tasks before returning
 				return
-			default:
 			}
 
 			// Check if budget exceeded before starting task
@@ -1244,6 +1376,9 @@ func (r *Runner) runParallel(ctx context.Context, project, path string, tasks []
 			go func(t *global.Task) {
 				defer wg.Done()
 				defer func() { <-sem }()
+				if stopRequested(ctx) {
+					return // stopped while it waited for a slot: it stays waiting
+				}
 
 				// Need to find the task set path for this task
 				taskInfo, taskSetPath, err := r.tasks.GetTask(project, t.UUID)
@@ -1256,7 +1391,7 @@ func (r *Runner) runParallel(ctx context.Context, project, path string, tasks []
 				}
 
 				localResult := &global.RunResult{}
-				r.executeTask(ctx, project, taskSetPath, taskInfo, localResult, budget, limits)
+				r.executeTask(ctx, project, taskSetPath, taskInfo, localResult, budget, limits.forSet(taskSetPath))
 
 				// Merge results
 				mu.Lock()
@@ -1269,7 +1404,7 @@ func (r *Runner) runParallel(ctx context.Context, project, path string, tasks []
 				// Check if task failed and we should enter recovery mode
 				// This is checked after task completion to allow other workers to finish
 				updatedTask, _, getErr := r.tasks.GetTask(project, t.UUID)
-				if getErr == nil && updatedTask.Work.Status != global.ExecutionStatusDone {
+				if getErr == nil && updatedTask.Work.Status != global.ExecutionStatusDone && !stopRequested(ctx) {
 					llmID := t.Work.LLMModelID
 					if llmID == "" {
 						llmID = r.config.DefaultLLM()
@@ -1298,7 +1433,7 @@ func (r *Runner) runParallel(ctx context.Context, project, path string, tasks []
 	// Check if max rounds reached with tasks still waiting
 	// Note: We don't mark tasks as failed here - they remain in waiting status
 	// so a future run can pick them up
-	remainingTasks := r.getTasksNeedingRetry(project, path)
+	remainingTasks := r.getTasksNeedingRetry(ctx, project, path, taskType)
 	if len(remainingTasks) > 0 {
 		r.logger.Warnf("Max rounds (%d) reached with %d task(s) still waiting", maxRounds, len(remainingTasks))
 		r.logToProject(project, fmt.Sprintf("Max rounds (%d) reached with %d task(s) still waiting. Tasks remain in waiting status for future runs.", maxRounds, len(remainingTasks)))
@@ -1309,6 +1444,9 @@ func (r *Runner) runParallel(ctx context.Context, project, path string, tasks []
 // Returns true if recovery succeeded (LLM is available), false if aborted or cancelled.
 func (r *Runner) handleRecovery(ctx context.Context, project string, recovery *recoveryState) bool {
 	for recovery.isInRecovery() {
+		if stopRequested(ctx) {
+			return false
+		}
 		// Check abort timeout
 		if recovery.shouldAbort() {
 			r.logger.Warnf("Project %s: Recovery timeout exceeded, aborting run", project)
@@ -1325,6 +1463,9 @@ func (r *Runner) handleRecovery(ctx context.Context, project string, recovery *r
 		select {
 		case <-ctx.Done():
 			r.logger.Infof("Project %s: Run cancelled during recovery", project)
+			return false
+		case <-stopChan(ctx):
+			r.logger.Infof("Project %s: Run stopped during recovery", project)
 			return false
 		case <-time.After(waitDuration):
 		}
@@ -1388,6 +1529,9 @@ func (r *Runner) executeTaskWithRecovery(ctx context.Context, project, path stri
 
 	// Execute the task
 	r.executeTask(ctx, project, path, task, result, budget, limits)
+	if stopRequested(ctx) {
+		return // a task the stop left unfinished has not failed
+	}
 
 	// Check if the task failed - if so, we may need to enter recovery mode
 	updatedTask, _, err := r.tasks.GetTask(project, task.UUID)
@@ -1434,8 +1578,13 @@ func (r *Runner) executeTask(ctx context.Context, project, path string, task *gl
 
 	// Wait for rate limiter
 	r.logger.Infof("Task %d: Waiting for rate limiter", task.ID)
-	r.rateLimiter.Wait()
+	if _, ok := r.rateLimiter.WaitOrStop(stopChan(ctx)); !ok {
+		return // the run was stopped (task_stop) while it waited
+	}
 	r.logger.Infof("Task %d: Rate limiter passed", task.ID)
+	if stopRequested(ctx) {
+		return // the run was stopped (task_stop): the task stays as it is
+	}
 
 	// Resolve and stamp the billing code before any model call, including the
 	// QA-only path below.
@@ -1452,8 +1601,38 @@ func (r *Runner) executeTask(ctx context.Context, project, path string, task *gl
 			r.logger.Infof("Task %d: Work already completed (found existing result), checking QA status", task.ID)
 			r.logToProject(project, fmt.Sprintf("Task %d: Work already completed, checking QA", task.ID))
 
+			// The QA and revision writers replace the result file's history
+			// with this process's, so start from the history on file: another
+			// process may have done the work, or later steps, since this one
+			// last touched the task.
+			r.resumeTaskHistory(task.UUID, existingResult.History)
+
 			// Update local task with the response for QA
 			task.Work.Status = global.ExecutionStatusDone
+
+			// QA asked for a revision. If the revision was saved but the
+			// task's status was not (the process stopped in between), QA
+			// reviews it now; otherwise revise now, then QA goes on as usual.
+			if task.QA.Enabled && task.QA.Status == global.ExecutionStatusDone && task.QA.Verdict == global.QAVerdictFail &&
+				revisionSaved(existingResult.History, task.QA.Invocations) {
+				r.logger.Infof("Task %d: revision already saved, starting QA on it", task.ID)
+				r.logToProject(project, fmt.Sprintf("Task %d: Revision already saved, checking it with QA", task.ID))
+				if _, err := r.tasks.UpdateTask(project, task.UUID, map[string]interface{}{
+					"work": map[string]interface{}{"status": global.ExecutionStatusDone},
+				}); err != nil {
+					r.logger.Errorf("Task %d: failed to save work status: %v", task.ID, err)
+					return
+				}
+				r.executeQAWorkflow(ctx, project, path, task, result, budget, limits)
+				return
+			}
+			if task.QA.Enabled && task.QA.Status == global.ExecutionStatusDone && task.QA.Verdict == global.QAVerdictFail {
+				r.logger.Infof("Task %d: QA asked for a revision, starting it", task.ID)
+				if r.reviseAfterQAFail(ctx, project, path, task, budget, limits) {
+					r.executeQAWorkflow(ctx, project, path, task, result, budget, limits)
+				}
+				return
+			}
 
 			// Check if QA needs to be run
 			if task.QA.Enabled && task.QA.Status != global.ExecutionStatusDone {
@@ -1478,6 +1657,9 @@ func (r *Runner) executeTask(ctx context.Context, project, path string, task *gl
 	// Load the task's knowledge before any invocation is counted: a task whose
 	// required records cannot be provided fails now, without retry.
 	knowledgeText, err := r.knowledgeSection(ctx, task)
+	if err != nil && callAborted(ctx) {
+		return // cut off by a forced stop: nothing has been counted yet
+	}
 	if err != nil {
 		r.logToProject(project, fmt.Sprintf("Task %d: Failed - %v", task.ID, err))
 		r.logger.Errorf("Task %d: Failed - %v", task.ID, err)
@@ -1488,6 +1670,11 @@ func (r *Runner) executeTask(ctx context.Context, project, path string, task *gl
 	// Update task metadata but keep status as 'waiting' until fully complete
 	// This ensures restarts will pick up interrupted tasks
 	r.logger.Infof("Task %d: Updating task metadata (status stays waiting until complete)", task.ID)
+	if task.Work.Invocations == 0 {
+		// A new execution (a new task, or one that was reset): history kept
+		// in memory from an earlier execution is not part of it.
+		r.taskHistory.Delete(task.UUID)
+	}
 	now := time.Now()
 	task.Work.Invocations++
 	task.Work.LastAttemptAt = &now
@@ -1552,7 +1739,11 @@ func (r *Runner) executeTask(ctx context.Context, project, path string, task *gl
 	r.logger.Infof("Task %d: Dispatching to LLM service", task.ID)
 	r.logLLMDispatch(task.ID, project, path, llmID, len(fullPrompt))
 	llmStartTime := time.Now()
-	dispatchResult, err := r.llm.Dispatch(ctx, dispatchReq)
+	dispatchResult, err := r.dispatchTask(ctx, task.UUID, global.RunStageWorker, dispatchReq)
+	if errors.Is(err, errCallAborted) {
+		r.logToProject(project, fmt.Sprintf("Task %d: worker call aborted by task_stop", task.ID))
+		return // given back as the run ends (giveBackAborted)
+	}
 
 	// Handle infrastructure errors (command couldn't execute at all)
 	if err != nil {
@@ -1723,63 +1914,78 @@ func (r *Runner) loadInstructionsFile(project string, task *global.Task) (string
 	return content, nil
 }
 
-// loadSchemaContent loads schema content from a path.
-// The path format determines the source:
-// - "playbook-name/path/file.json" -> load from playbook
-// - If it starts with '{' -> treat as inline JSON schema
-// - Otherwise -> load from project files
+// templateLoaders returns the sources a project's report templates,
+// template manifests, and response schemas are looked up in. The order is
+// reporting.Loaders': playbook, project, then reference.
+func (r *Runner) templateLoaders(project string) reporting.Loaders {
+	var l reporting.Loaders
+	if r.playbooks != nil {
+		l.Playbook = reporting.ContentLoaderFunc(func(path string) (string, error) {
+			parts := strings.SplitN(path, "/", 2)
+			if len(parts) < 2 {
+				return "", fmt.Errorf("invalid playbook path: %s (expected playbook-name/path)", path)
+			}
+			item, err := r.playbooks.GetFile(parts[0], parts[1], 0, 0)
+			if err != nil {
+				return "", err
+			}
+			return item.Content, nil
+		})
+	}
+	if r.tasks != nil {
+		l.Project = reporting.ContentLoaderFunc(func(path string) (string, error) {
+			return r.tasks.GetProjectFile(project, path)
+		})
+	}
+	if r.reference != nil {
+		l.Reference = reporting.ContentLoaderFunc(func(path string) (string, error) {
+			item, err := r.reference.Get(path, 0, 0)
+			if err != nil {
+				return "", err
+			}
+			return item.Content, nil
+		})
+	}
+	return l
+}
+
+// reporterFor returns a reporter that finds the project's templates.
+func (r *Runner) reporterFor(project string) *reporting.Reporter {
+	return reporting.New(r.logger, reporting.WithLoaders(r.templateLoaders(project)), reporting.WithFileModes(r.config.DirMode(), r.config.FileMode()))
+}
+
+// ResponseSchema returns the response schema schemaPath names: an inline JSON
+// schema (text starting with '{') as is, otherwise the file found by the one
+// lookup task_run uses (playbook, project, then reference). The error wraps
+// reporting.ErrNotFound when no source has the file.
+func (r *Runner) ResponseSchema(project, schemaPath string) (string, error) {
+	if strings.HasPrefix(strings.TrimSpace(schemaPath), "{") {
+		return schemaPath, nil
+	}
+	return r.templateLoaders(project).Find(schemaPath)
+}
+
+// loadSchemaContent loads schema content from a path, as ResponseSchema
+// does. It returns "" when there is none.
 func (r *Runner) loadSchemaContent(project, schemaPath string) string {
 	if schemaPath == "" {
 		return ""
 	}
-
-	// Check if it's an inline JSON schema
-	if strings.HasPrefix(strings.TrimSpace(schemaPath), "{") {
-		return schemaPath
+	content, err := r.ResponseSchema(project, schemaPath)
+	if err != nil {
+		r.logger.Warnf("Failed to load schema from path: %s", schemaPath)
+		return ""
 	}
-
-	// Check if it's a playbook path (contains '/')
-	if strings.Contains(schemaPath, "/") {
-		parts := strings.SplitN(schemaPath, "/", 2)
-		if len(parts) == 2 && r.playbooks != nil {
-			playbookName := parts[0]
-			path := parts[1]
-			if item, err := r.playbooks.GetFile(playbookName, path, 0, 0); err == nil {
-				return item.Content
-			}
-			r.logger.Warnf("Failed to load schema from playbook %s/%s", playbookName, path)
-		}
-	}
-
-	// Try loading from project files
-	if content, err := r.tasks.GetProjectFile(project, schemaPath); err == nil {
-		return content
-	}
-
-	r.logger.Warnf("Failed to load schema from path: %s", schemaPath)
-	return ""
+	return content
 }
 
-// templateFileExists checks if a template file exists (may be empty).
-// Returns true if the file exists, false if not found.
+// templateFileExists checks if a template file exists (may be empty), as
+// templateLoaders finds it.
 func (r *Runner) templateFileExists(project, templatePath string) bool {
 	if templatePath == "" {
 		return false
 	}
-
-	// Check if it's a playbook path (contains '/')
-	if strings.Contains(templatePath, "/") {
-		parts := strings.SplitN(templatePath, "/", 2)
-		if len(parts) == 2 && r.playbooks != nil {
-			playbookName := parts[0]
-			path := parts[1]
-			_, err := r.playbooks.GetFile(playbookName, path, 0, 0)
-			return err == nil
-		}
-	}
-
-	// Try loading from project files
-	_, err := r.tasks.GetProjectFile(project, templatePath)
+	_, err := r.templateLoaders(project).Find(templatePath)
 	return err == nil
 }
 
@@ -2147,7 +2353,7 @@ func (r *Runner) finishTask(project, path string, task *global.Task, response, e
 			resultPath := filepath.Join(resultsDir, resultFilename)
 			resultData, err := json.MarshalIndent(taskResult, "", "  ")
 			if err == nil {
-				if writeErr := global.WriteFileExact(resultPath, resultData, r.config.FileMode()); writeErr != nil {
+				if writeErr := global.AtomicWrite(resultPath, resultData, r.config.DirMode(), r.config.FileMode()); writeErr != nil {
 					r.logger.Warnf("Task %d: Failed to save result file: %v", task.ID, writeErr)
 				} else {
 					r.logger.Infof("Task %d: Results written to %s (%d bytes)", task.ID, resultFilename, len(resultData))
@@ -2238,7 +2444,7 @@ func (r *Runner) writeFailedTaskResult(project string, task *global.Task, fullPr
 		return
 	}
 
-	if writeErr := global.WriteFileExact(resultPath, resultData, r.config.FileMode()); writeErr != nil {
+	if writeErr := global.AtomicWrite(resultPath, resultData, r.config.DirMode(), r.config.FileMode()); writeErr != nil {
 		r.logger.Warnf("Task %d: Failed to save failed result file: %v", task.ID, writeErr)
 	} else {
 		r.logger.Infof("Task %d: Failed task results written to %s (%d bytes)", task.ID, resultFilename, len(resultData))
@@ -2506,6 +2712,10 @@ func (r *Runner) executeQAWorkflow(ctx context.Context, project, path string, ta
 	r.logToProject(project, fmt.Sprintf("Task %d: Starting QA workflow", task.ID))
 
 	for task.QA.Invocations < limits.MaxQA {
+		if stopRequested(ctx) {
+			r.leaveForNextRun(project, task)
+			return
+		}
 		// Check budget before QA call
 		if budget != nil && budget.exceeded {
 			r.logger.Warnf("Task %d: LLM budget exceeded, stopping QA workflow", task.ID)
@@ -2515,6 +2725,10 @@ func (r *Runner) executeQAWorkflow(ctx context.Context, project, path string, ta
 
 		// Execute QA
 		err := r.executeQA(ctx, project, path, task, budget, limits)
+		if errors.Is(err, errCallAborted) {
+			r.logToProject(project, fmt.Sprintf("Task %d: QA call aborted by task_stop", task.ID))
+			return // given back as the run ends (giveBackAborted)
+		}
 		if err != nil {
 			// Check if it's a schema validation error that can be retried
 			if sve, ok := IsSchemaValidationError(err); ok {
@@ -2567,59 +2781,85 @@ func (r *Runner) executeQAWorkflow(ctx context.Context, project, path string, ta
 			return
 
 		case global.QAVerdictFail:
-			// Check if we can retry
-			if task.QA.Invocations >= limits.MaxQA {
-				r.logger.Warnf("Task %d: QA failed and max QA invocations reached (%d/%d)", task.ID, task.QA.Invocations, limits.MaxQA)
-				r.logToProject(project, fmt.Sprintf("Task %d: QA failed, max invocations reached", task.ID))
-
-				// Mark both QA and Work as failed to prevent infinite retry rounds
-				qaUpdates := map[string]interface{}{
-					"work": map[string]interface{}{
-						"status": global.ExecutionStatusFailed,
-					},
-					"qa": map[string]interface{}{
-						"status": global.ExecutionStatusFailed,
-					},
-				}
-				if _, updateErr := r.tasks.UpdateTask(project, task.UUID, qaUpdates); updateErr != nil {
-					r.logger.Errorf("Task %d: Failed to save QA failure status: %v", task.ID, updateErr)
-				}
-				return
-			}
-
-			// Check budget before revision
-			if budget != nil && budget.exceeded {
-				r.logger.Warnf("Task %d: LLM budget exceeded, stopping QA workflow", task.ID)
-				r.logToProject(project, fmt.Sprintf("Task %d: LLM budget exceeded, revision stopped", task.ID))
-				return
-			}
-
-			// Revise work with QA feedback
-			r.logger.Infof("Task %d: QA verdict 'fail', revising work (%d/%d)", task.ID, task.QA.Invocations, limits.MaxQA)
-			r.logToProject(project, fmt.Sprintf("Task %d: QA failed, revising work (%d/%d)", task.ID, task.QA.Invocations, limits.MaxQA))
-
-			err = r.reviseWork(ctx, project, path, task, budget, limits)
-			if err != nil {
-				r.logger.Errorf("Task %d: Work revision failed: %v", task.ID, err)
-				r.logToProject(project, fmt.Sprintf("Task %d: Work revision failed: %v", task.ID, err))
-
-				// Mark both QA and Work as failed to prevent infinite retry rounds
-				qaUpdates := map[string]interface{}{
-					"work": map[string]interface{}{
-						"status": global.ExecutionStatusFailed,
-					},
-					"qa": map[string]interface{}{
-						"status":      global.ExecutionStatusFailed,
-						"invocations": task.QA.Invocations,
-					},
-				}
-				if _, updateErr := r.tasks.UpdateTask(project, task.UUID, qaUpdates); updateErr != nil {
-					r.logger.Errorf("Task %d: Failed to save QA failure status: %v", task.ID, updateErr)
-				}
+			if !r.reviseAfterQAFail(ctx, project, path, task, budget, limits) {
 				return
 			}
 		}
 	}
+}
+
+// reviseAfterQAFail handles a QA verdict "fail": the task fails if QA has
+// had its last call, and is otherwise revised with the QA feedback. It
+// returns true when QA should run again on the revised work.
+func (r *Runner) reviseAfterQAFail(ctx context.Context, project, path string, task *global.Task, budget *runBudget, limits global.Limits) bool {
+	// Check if we can retry
+	if task.QA.Invocations >= limits.MaxQA {
+		r.logger.Warnf("Task %d: QA failed and max QA invocations reached (%d/%d)", task.ID, task.QA.Invocations, limits.MaxQA)
+		r.logToProject(project, fmt.Sprintf("Task %d: QA failed, max invocations reached", task.ID))
+
+		// Mark both QA and Work as failed to prevent infinite retry rounds
+		qaUpdates := map[string]interface{}{
+			"work": map[string]interface{}{
+				"status": global.ExecutionStatusFailed,
+			},
+			"qa": map[string]interface{}{
+				"status": global.ExecutionStatusFailed,
+			},
+		}
+		if _, updateErr := r.tasks.UpdateTask(project, task.UUID, qaUpdates); updateErr != nil {
+			r.logger.Errorf("Task %d: Failed to save QA failure status: %v", task.ID, updateErr)
+		}
+		return false
+	}
+
+	// Check budget before revision. The task ends as it is: done, with QA
+	// verdict fail.
+	if budget != nil && budget.exceeded {
+		r.logger.Warnf("Task %d: LLM budget exceeded, stopping QA workflow", task.ID)
+		r.logToProject(project, fmt.Sprintf("Task %d: LLM budget exceeded, revision stopped", task.ID))
+		if _, updateErr := r.tasks.UpdateTask(project, task.UUID, map[string]interface{}{
+			"work": map[string]interface{}{"status": global.ExecutionStatusDone},
+		}); updateErr != nil {
+			r.logger.Errorf("Task %d: Failed to save work status: %v", task.ID, updateErr)
+		}
+		return false
+	}
+
+	// A stopped run starts no revision: the task stays waiting with its QA
+	// verdict, and the next run revises it.
+	if stopRequested(ctx) {
+		r.logToProject(project, fmt.Sprintf("Task %d: revision not started: the run was stopped (task_stop); the next task_run revises it", task.ID))
+		return false
+	}
+
+	// Revise work with QA feedback
+	r.logger.Infof("Task %d: QA verdict 'fail', revising work (%d/%d)", task.ID, task.QA.Invocations, limits.MaxQA)
+	r.logToProject(project, fmt.Sprintf("Task %d: QA failed, revising work (%d/%d)", task.ID, task.QA.Invocations, limits.MaxQA))
+
+	if err := r.reviseWork(ctx, project, path, task, budget, limits); err != nil {
+		if errors.Is(err, errCallAborted) {
+			r.logToProject(project, fmt.Sprintf("Task %d: revision call aborted by task_stop", task.ID))
+			return false // given back as the run ends (giveBackAborted)
+		}
+		r.logger.Errorf("Task %d: Work revision failed: %v", task.ID, err)
+		r.logToProject(project, fmt.Sprintf("Task %d: Work revision failed: %v", task.ID, err))
+
+		// Mark both QA and Work as failed to prevent infinite retry rounds
+		qaUpdates := map[string]interface{}{
+			"work": map[string]interface{}{
+				"status": global.ExecutionStatusFailed,
+			},
+			"qa": map[string]interface{}{
+				"status":      global.ExecutionStatusFailed,
+				"invocations": task.QA.Invocations,
+			},
+		}
+		if _, updateErr := r.tasks.UpdateTask(project, task.UUID, qaUpdates); updateErr != nil {
+			r.logger.Errorf("Task %d: Failed to save QA failure status: %v", task.ID, updateErr)
+		}
+		return false
+	}
+	return true
 }
 
 // executeQA executes the QA step for a task
@@ -2629,6 +2869,9 @@ func (r *Runner) executeQA(ctx context.Context, project, path string, task *glob
 	// QA checks the answer against the same knowledge the worker had.
 	knowledgeText, err := r.knowledgeSection(ctx, task)
 	if err != nil {
+		if callAborted(ctx) {
+			return errCallAborted // nothing counted yet
+		}
 		return err
 	}
 
@@ -2692,7 +2935,10 @@ func (r *Runner) executeQA(ctx context.Context, project, path string, task *glob
 
 	r.logLLMDispatch(task.ID, project, path, qaLLMID, len(qaPrompt))
 	qaLLMStartTime := time.Now()
-	dispatchResult, err := r.llm.Dispatch(ctx, dispatchReq)
+	dispatchResult, err := r.dispatchTask(ctx, task.UUID, global.RunStageQA, dispatchReq)
+	if errors.Is(err, errCallAborted) {
+		return err
+	}
 	if err != nil {
 		r.recordHistory(project, task.UUID, "system", "error", fmt.Sprintf("QA LLM call failed: %v", err), qaLLMID, task.QA.Invocations)
 		r.logLLMFinish(task.ID, qaLLMID, nil, err.Error())
@@ -2816,11 +3062,17 @@ func (r *Runner) executeQA(ctx context.Context, project, path string, task *glob
 	// Store resolved canonical LLM ID for result file (mirrors worker/revision pattern)
 	task.QA.LLMModelID = qaLLMID
 
-	// Update task with QA results AND set work.status to done
-	// This is the final status update - task is now fully complete
+	// Update task with QA results AND set work.status to done: the task is
+	// complete, unless the verdict "fail" leaves a revision to do, when work
+	// stays waiting until the revision is saved. A stop before then leaves
+	// the task eligible, and its next run revises it.
+	workStatus := global.ExecutionStatusDone
+	if qaResult.Verdict == global.QAVerdictFail && task.QA.Invocations < limits.MaxQA {
+		workStatus = global.ExecutionStatusWaiting
+	}
 	qaUpdates = map[string]interface{}{
 		"work": map[string]interface{}{
-			"status": global.ExecutionStatusDone, // Task fully complete after QA
+			"status": workStatus,
 		},
 		"qa": map[string]interface{}{
 			"status":       global.ExecutionStatusDone,
@@ -2831,15 +3083,11 @@ func (r *Runner) executeQA(ctx context.Context, project, path string, task *glob
 		},
 	}
 
-	updatedTask, err := r.tasks.UpdateTask(project, task.UUID, qaUpdates)
-	if err != nil {
-		return fmt.Errorf("failed to save QA results: %w", err)
-	}
-
-	// Update local task reference
-	task.QA = updatedTask.QA
-
-	// Update result file with QA data
+	// Update result file with QA data first: the revision a verdict "fail"
+	// asks for reads its feedback from the file, so the task's status may
+	// only say QA is done once the file has the verdict. A stop in between
+	// leaves QA processing with its result saved, which Runner.Recover
+	// completes from the file (refundInterrupted).
 	resultsDir := r.tasks.GetResultsDir(project)
 	resultFilename := task.UUID + ".json"
 	resultPath := filepath.Join(resultsDir, resultFilename)
@@ -2872,8 +3120,8 @@ func (r *Runner) executeQA(ctx context.Context, project, path string, task *glob
 			// Save updated result
 			updatedData, err := json.MarshalIndent(taskResult, "", "  ")
 			if err == nil {
-				if writeErr := global.WriteFileExact(resultPath, updatedData, r.config.FileMode()); writeErr != nil {
-					r.logger.Warnf("Task %d: Failed to save QA result to file: %v", task.ID, writeErr)
+				if writeErr := global.AtomicWrite(resultPath, updatedData, r.config.DirMode(), r.config.FileMode()); writeErr != nil {
+					return fmt.Errorf("failed to save QA result to file: %w", writeErr)
 				} else {
 					r.logger.Infof("Task %d: QA results written to %s (%d bytes)", task.ID, resultFilename, len(updatedData))
 					r.logToProject(project, fmt.Sprintf("Task %d: QA results written to %s", task.ID, resultFilename))
@@ -2883,6 +3131,14 @@ func (r *Runner) executeQA(ctx context.Context, project, path string, task *glob
 			}
 		}
 	}
+
+	updatedTask, err := r.tasks.UpdateTask(project, task.UUID, qaUpdates)
+	if err != nil {
+		return fmt.Errorf("failed to save QA results: %w", err)
+	}
+
+	// Update local task reference
+	task.QA = updatedTask.QA
 
 	return nil
 }
@@ -2994,7 +3250,10 @@ func (r *Runner) buildQAPrompt(project, path string, task *global.Task, knowledg
 		return "", fmt.Errorf("work result not found in results file")
 	}
 
-	sb.WriteString(fullResult)
+	// The work is another model's output: QA reads it as data, told first
+	// what to do with it.
+	sb.WriteString(qaReviewDirective)
+	sb.WriteString(global.WrapUntrusted(global.SourceWorker, fullResult))
 
 	return sb.String(), nil
 }
@@ -3006,6 +3265,9 @@ func (r *Runner) reviseWork(ctx context.Context, project, path string, task *glo
 
 	knowledgeText, err := r.knowledgeSection(ctx, task)
 	if err != nil {
+		if callAborted(ctx) {
+			return errCallAborted // nothing counted yet
+		}
 		return err
 	}
 
@@ -3066,7 +3328,7 @@ func (r *Runner) reviseWork(ctx context.Context, project, path string, task *glo
 	// Include the full QA result so the worker can see all feedback details
 	sb.WriteString("=== QA FEEDBACK ===\n\n")
 	fmt.Fprintf(&sb, "The previous attempt was reviewed by QA and received verdict: %s\n\n", task.QA.Verdict)
-	sb.WriteString("Full QA response:\n")
+	sb.WriteString(reviseDirective)
 
 	// Load QA result from results file
 	resultsDir := r.tasks.GetResultsDir(project)
@@ -3074,7 +3336,8 @@ func (r *Runner) reviseWork(ctx context.Context, project, path string, task *glo
 	if data, err := os.ReadFile(resultPath); err == nil {
 		var taskResult global.TaskResult
 		if err := json.Unmarshal(data, &taskResult); err == nil && taskResult.QA != nil {
-			sb.WriteString(taskResult.QA.Response)
+			// QA's response is another model's output: the worker reads it as data.
+			sb.WriteString(global.WrapUntrusted(global.SourceQA, taskResult.QA.Response))
 		} else {
 			sb.WriteString("(QA response not found in results file)")
 		}
@@ -3136,7 +3399,10 @@ func (r *Runner) reviseWork(ctx context.Context, project, path string, task *glo
 
 	r.logLLMDispatch(task.ID, project, path, llmID, len(fullPrompt))
 	revisionLLMStartTime := time.Now()
-	dispatchResult, err := r.llm.Dispatch(ctx, dispatchReq)
+	dispatchResult, err := r.dispatchTask(ctx, task.UUID, global.RunStageRevision, dispatchReq)
+	if errors.Is(err, errCallAborted) {
+		return err
+	}
 	if err != nil {
 		r.recordHistory(project, task.UUID, "system", "error", fmt.Sprintf("Revision LLM call failed: %v", err), llmID, task.Work.Invocations)
 		r.logLLMFinish(task.ID, llmID, nil, err.Error())
@@ -3203,7 +3469,7 @@ func (r *Runner) reviseWork(ctx context.Context, project, path string, task *glo
 		resultPath := filepath.Join(resultsDir, resultFilename)
 		resultData, err := json.MarshalIndent(taskResult, "", "  ")
 		if err == nil {
-			if writeErr := global.WriteFileExact(resultPath, resultData, r.config.FileMode()); writeErr != nil {
+			if writeErr := global.AtomicWrite(resultPath, resultData, r.config.DirMode(), r.config.FileMode()); writeErr != nil {
 				r.logger.Warnf("Task %d: Failed to save result file: %v", task.ID, writeErr)
 			} else {
 				r.logger.Infof("Task %d: Revised results written to %s (%d bytes)", task.ID, resultFilename, len(resultData))
@@ -3279,14 +3545,15 @@ func (r *Runner) generateAndSaveReport(project, pathFilter string) ([]string, er
 		PathPrefix: pathFilter,
 	}
 	resultsDir := r.tasks.GetResultsDir(project)
-	report := r.reporter.BuildReport(project, taskSetList.TaskSets, filter, resultsDir)
+	reporter := r.reporterFor(project)
+	report := reporter.BuildReport(project, taskSetList.TaskSets, filter, resultsDir)
 
 	// Collect all unique report suffixes and their template configs
 	// Map: suffix -> template file path (from first taskset that defines it)
 	reportConfigs := make(map[string]string)
 
 	for _, ts := range report.TaskSets {
-		configs := r.reporter.LoadTemplateConfigs(ts.WorkerReportTemplate)
+		configs := reporter.LoadTemplateConfigs(ts.WorkerReportTemplate)
 		for _, cfg := range configs {
 			if _, exists := reportConfigs[cfg.Suffix]; !exists {
 				reportConfigs[cfg.Suffix] = cfg.File
@@ -3309,7 +3576,7 @@ func (r *Runner) generateAndSaveReport(project, pathFilter string) ([]string, er
 		for _, ts := range report.TaskSets {
 			// Find the template file for this suffix from this taskset
 			tsTemplateFile := templateFile // default from first taskset
-			tsConfigs := r.reporter.LoadTemplateConfigs(ts.WorkerReportTemplate)
+			tsConfigs := reporter.LoadTemplateConfigs(ts.WorkerReportTemplate)
 			for _, cfg := range tsConfigs {
 				if cfg.Suffix == suffix {
 					tsTemplateFile = cfg.File
@@ -3324,7 +3591,7 @@ func (r *Runner) generateAndSaveReport(project, pathFilter string) ([]string, er
 			for _, task := range ts.Tasks {
 				if task.WorkResult != "" {
 					// Use template if configured, otherwise raw result
-					renderedResult := r.reporter.RenderWithTemplate(task, tsTemplateFile)
+					renderedResult := reporter.RenderWithTemplate(task, tsTemplateFile)
 					trimmedResult := strings.TrimSpace(renderedResult)
 					// Only add content and separator if template produced output
 					if trimmedResult != "" {
@@ -3375,10 +3642,28 @@ func (r *Runner) generateAndSaveReport(project, pathFilter string) ([]string, er
 // Callback event types. The "completed" event is fired when every task in the
 // taskset reached the done state; "failed" is fired when any task ended in a
 // non-done terminal state.
+// "interrupted" is fired when a run interrupted by restarts is given up
+// (Runner.Recover).
 const (
-	callbackEventCompleted = "completed"
-	callbackEventFailed    = "failed"
+	callbackEventCompleted   = "completed"
+	callbackEventFailed      = "failed"
+	callbackEventInterrupted = "interrupted"
 )
+
+// Run-level error codes of a callback payload: they replace the first failed
+// task's code when the run itself, not a task, is why it ended.
+const (
+	callbackErrorPreflight   = "preflight_failed" // a model failed the pre-flight check; no task was started
+	callbackErrorInterrupted = "run_interrupted"  // event "interrupted"
+)
+
+// completionNotice is what a run's end adds to its callbacks beyond the task
+// statuses. The zero value adds nothing.
+type completionNotice struct {
+	event   string // overrides the event derived from the task statuses
+	code    string // run-level error code
+	message string // run-level error message
+}
 
 // CompletionSink receives the JSON-encoded CallbackPayload when a taskset run
 // finishes. An embedding host application injects one to deliver the
@@ -3400,40 +3685,76 @@ type CallbackTask struct {
 // CallbackPayload is the JSON document delivered to the CompletionSink when a
 // taskset run finishes.
 type CallbackPayload struct {
-	Event        string         `json:"event"` // "completed" or "failed"
+	Event        string         `json:"event"` // "completed", "failed" or "interrupted"
 	Project      string         `json:"project"`
 	Path         string         `json:"path"`
+	RunID        string         `json:"run_id,omitempty"`  // the run's id (for Runner.Delivered)
+	Resumes      int            `json:"resumes,omitempty"` // times the run was resumed after an interruption
 	CompletedAt  time.Time      `json:"completed_at"`
 	ErrorCode    string         `json:"error_code,omitempty"`    // Machine-readable failure code (event=failed only)
 	ErrorMessage string         `json:"error_message,omitempty"` // Human-readable failure message (event=failed only)
 	Tasks        []CallbackTask `json:"tasks"`
 }
 
-// sendCallback delivers a completion callback for a finished taskset to the
-// injected CompletionSink (the host turns it into an agent notification). The
-// event field and top-level error info are derived from the reloaded task
-// statuses: "completed" if every task is done, otherwise "failed" with the first
-// non-done task's error_code/error_message surfaced at the payload root.
-// No-op when no sink is injected (standalone Maestro). Fire and forget.
-func (r *Runner) sendCallback(project string, ts *global.TaskSet, notify CompletionSink) {
+// deliverCompletions hands the completion callback of each task set in sets
+// to the injected CompletionSink (the host turns it into an agent
+// notification). Every run tells its own caller about every task set it owes,
+// whatever earlier runs of the same task sets sent; a task set this run has
+// already reported on (before a restart) is skipped, unless its notification
+// is still awaiting the host's confirmation (run started with
+// ConfirmDelivery): that one is handed over again, unchanged. No-op when no
+// sink is injected (standalone Maestro). ar is the run's record, nil outside
+// a recorded run.
+//
+// Delivery is at least once: the run records that it reported on a task set
+// right after handing the notification over, so a stop in between hands it
+// over again after a restart (with the same run_id and path).
+func (r *Runner) deliverCompletions(project string, ar *activeRun, sets []string, notify CompletionSink, notice completionNotice) {
 	if notify == nil {
 		return
 	}
+	runID, resumes, confirm, outbox, notified := ar.deliveryState()
+	for _, path := range sets {
+		if payload, ok := outbox[path]; ok {
+			notify(payload)
+			ar.markNotified(path)
+			r.logger.Infof("Callback: handed over again the completion for taskset %s (run %s)", path, runID)
+			continue
+		}
+		if slices.Contains(notified, path) {
+			r.logger.Debugf("Callback: run %s already reported on taskset %s", runID, path)
+			continue
+		}
+		payload, event, ok := r.completionPayload(project, path, runID, resumes, notice)
+		if !ok {
+			continue
+		}
+		if confirm {
+			ar.addOutbox(path, payload)
+		}
+		notify(payload)
+		ar.markNotified(path)
+		r.logger.Infof("Callback: delivered completion for taskset %s (event=%s)", path, event)
+		if err := r.tasks.MarkCallbackDelivered(project, path); err != nil {
+			r.logger.Warnf("Callback: failed to mark callback delivered for %s: %v", path, err)
+		}
+	}
+}
 
+// completionPayload builds the completion callback of task set path. The
+// event and top-level error info are derived from the reloaded task statuses:
+// "completed" if every task is done, otherwise "failed" with the first
+// non-done task's error_code/error_message surfaced at the payload root;
+// notice overrides them. ok is false when the task set cannot be loaded.
+func (r *Runner) completionPayload(project, path, runID string, resumes int, notice completionNotice) (payload []byte, event string, ok bool) {
 	// Reload the taskset from disk to get final per-task statuses
-	reloaded, err := r.tasks.GetTaskSet(project, ts.Path)
+	reloaded, err := r.tasks.GetTaskSet(project, path)
 	if err != nil {
-		r.logger.Errorf("Callback: failed to reload taskset %s for project %s: %v", ts.Path, project, err)
-		return
+		r.logger.Errorf("Callback: failed to reload taskset %s for project %s: %v", path, project, err)
+		return nil, "", false
 	}
 
-	// Skip if callback already delivered (guards against re-fires from any code path)
-	if reloaded.CallbackedAt != nil {
-		r.logger.Warnf("Callback: skipping already-delivered callback for %s (delivered at %s)", ts.Path, reloaded.CallbackedAt.Format(time.RFC3339))
-		return
-	}
-
-	event := callbackEventCompleted
+	event = callbackEventCompleted
 	var topErrorCode, topErrorMessage string
 	tasks := make([]CallbackTask, 0, len(reloaded.Tasks))
 
@@ -3459,28 +3780,29 @@ func (r *Runner) sendCallback(project string, ts *global.TaskSet, notify Complet
 	if event == callbackEventFailed && topErrorCode == "" {
 		topErrorCode = "task_failed"
 	}
+	if notice.event != "" {
+		event = notice.event
+	}
+	if notice.code != "" {
+		topErrorCode, topErrorMessage = notice.code, notice.message
+	}
 
-	payload := CallbackPayload{
+	data, err := json.Marshal(CallbackPayload{
 		Event:        event,
 		Project:      project,
 		Path:         reloaded.Path,
+		RunID:        runID,
+		Resumes:      resumes,
 		CompletedAt:  time.Now(),
 		ErrorCode:    topErrorCode,
 		ErrorMessage: topErrorMessage,
 		Tasks:        tasks,
-	}
-
-	data, err := json.Marshal(payload)
+	})
 	if err != nil {
-		r.logger.Errorf("Callback: failed to marshal payload for taskset %s: %v", ts.Path, err)
-		return
+		r.logger.Errorf("Callback: failed to marshal payload for taskset %s: %v", path, err)
+		return nil, "", false
 	}
-
-	notify(data)
-	r.logger.Infof("Callback: delivered completion for taskset %s (event=%s)", ts.Path, event)
-	if err := r.tasks.MarkCallbackDelivered(project, ts.Path); err != nil {
-		r.logger.Warnf("Callback: failed to mark callback delivered for %s: %v", ts.Path, err)
-	}
+	return data, event, true
 }
 
 // DispatchRequest holds parameters for a single-task fire-and-forget dispatch
@@ -3496,6 +3818,11 @@ type DispatchRequest struct {
 	CallbackURL            string
 	Knowledge              *global.KnowledgeRequest // optional; needs a knowledge source (SetKnowledge)
 	Billing                string                   // optional billing code; empty: the host's (SetHostBilling)
+	// Target is opaque data an embedding host attaches to the dispatch so it
+	// can find the caller again; Maestro stores it in the run record unread.
+	Target json.RawMessage `json:"-"`
+	// ConfirmDelivery is as for global.RunRequest.
+	ConfirmDelivery bool `json:"-"`
 }
 
 // DispatchResult is returned immediately from RunDispatch
@@ -3533,17 +3860,45 @@ func (r *Runner) RunDispatch(ctx context.Context, req *DispatchRequest, notify C
 		title = "Dispatched task"
 	}
 
-	// Create taskset with SkipValidation=true
-	_, err := r.tasks.CreateTaskSet(req.Project, path, title, "", nil, false, global.Limits{}, true, req.CallbackURL)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create dispatch taskset: %w", err)
-	}
-
 	// The host's billing code is captured now, on the request's context: the
 	// task runs on a detached context, by when it may have changed.
 	billing := req.Billing
+	hostBilling := ""
 	if billing == "" {
-		billing = r.hostBillingFor(ctx)
+		hostBilling = r.hostBillingFor(ctx)
+		billing = hostBilling
+	}
+
+	// Record the dispatch before its task set exists, so a task_run starting
+	// meanwhile sees it as in progress and leaves its task alone. Unlike a
+	// run it is not checked against other live runs: dispatches run
+	// concurrently with runs and with each other. A record whose task set
+	// never came to exist is removed by Runner.Recover.
+	run, _, err := r.startRun(RunRecord{
+		Kind:            global.RunKindDispatch,
+		Project:         req.Project,
+		Path:            path,
+		Billing:         req.Billing,
+		HostBilling:     hostBilling,
+		TaskSets:        []string{path},
+		Target:          req.Target,
+		ConfirmDelivery: req.ConfirmDelivery,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to start dispatch: %w", err)
+	}
+
+	// Create taskset with SkipValidation=true
+	if _, err := r.tasks.CreateTaskSet(req.Project, path, title, "", nil, false, global.Limits{}, true, req.CallbackURL); err != nil {
+		run.finish()
+		return nil, fmt.Errorf("failed to create dispatch taskset: %w", err)
+	}
+	// Recorded so that Runner.Recover deletes the set only if it is this
+	// dispatch's own. A stop before this leaves an empty set behind.
+	if err := run.tryUpdate(func(rec *RunRecord) { rec.CreatedTaskSet = true }); err != nil {
+		_ = r.tasks.DeleteTaskSet(req.Project, path)
+		run.finish()
+		return nil, fmt.Errorf("failed to start dispatch: %w", err)
 	}
 
 	// Create the single task
@@ -3562,6 +3917,7 @@ func (r *Runner) RunDispatch(ctx context.Context, req *DispatchRequest, notify C
 	if err != nil {
 		// Clean up taskset on task creation failure
 		_ = r.tasks.DeleteTaskSet(req.Project, path)
+		run.finish()
 		return nil, fmt.Errorf("failed to create dispatch task: %w", err)
 	}
 
@@ -3578,7 +3934,7 @@ func (r *Runner) RunDispatch(ctx context.Context, req *DispatchRequest, notify C
 	// Execute asynchronously - does NOT use runningProjects lock so dispatches
 	// run concurrently with regular runs and other dispatches
 	r.activeRuns.Add(1)
-	go r.runDispatchExecution(detachContext(ctx), req, task, path, r.tasks.GetTask, notify)
+	go r.runDispatchExecution(withActiveRun(detachContext(ctx), run), req, task, path, r.tasks.GetTask, notify)
 
 	return result, nil
 }
@@ -3586,53 +3942,58 @@ func (r *Runner) RunDispatch(ctx context.Context, req *DispatchRequest, notify C
 // runDispatchExecution runs the dispatched task and fires the callback. It owns
 // the activeRuns counter. Extracted from RunDispatch
 // so tests can drive specific failure paths (e.g. GetTask failing after a successful
-// CreateTask) deterministically by injecting initialLoadTask.
+// CreateTask) deterministically by injecting initialLoadTask. A resumed
+// dispatch whose task had already finished goes straight to the callback.
 func (r *Runner) runDispatchExecution(ctx context.Context, req *DispatchRequest, task *global.Task, path string,
 	initialLoadTask func(project, taskUUID string) (*global.Task, string, error), notify CompletionSink) {
 	defer r.activeRuns.Done()
+	run := activeRunFrom(ctx)
+	defer run.end()
+	defer r.settleSupersedes(run)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	run.watchStop(cancel)
 
 	// Load the task (fresh from disk)
 	taskInfo, taskSetPath, err := initialLoadTask(req.Project, task.UUID)
 	if err != nil {
 		r.logger.Errorf("Dispatch: failed to load task %s: %v", task.UUID, err)
 		r.failTaskPreExecution(req.Project, task, "task_load_failed", err.Error(), nil)
-		r.dispatchCallback(req.Project, path, notify)
+		run.endWork() // its work is over: the stop watch ends
+		r.deliverCompletions(req.Project, run, []string{path}, notify, completionNotice{})
 		return
 	}
 
-	// Use default limits for dispatch tasks
-	limits := r.config.Runner().Limits.WithDefaults()
-	budget := r.newRunBudget([]*global.Task{taskInfo}, limits, 0.10)
-	localResult := &global.RunResult{}
+	if !run.stopRequested() && (taskInfo.Work.Status == global.ExecutionStatusWaiting || taskInfo.Work.Status == global.ExecutionStatusRetry) {
+		// Use default limits for dispatch tasks
+		limits := r.config.Runner().Limits.WithDefaults()
+		budget := r.newRunBudget([]*global.Task{taskInfo}, func(*global.Task) global.Limits { return limits }, 0.10)
+		localResult := &global.RunResult{}
 
-	r.executeTask(ctx, req.Project, taskSetPath, taskInfo, localResult, budget, limits)
+		r.executeTask(ctx, req.Project, taskSetPath, taskInfo, localResult, budget, limits)
 
-	// Dispatch is single-shot; any non-terminal state after executeTask
-	// (e.g. a buildPrompt failure that left the task in 'waiting' for retry)
-	// must be coerced to 'failed' so the callback and result file are correct.
-	if reloaded, _, getErr := r.tasks.GetTask(req.Project, task.UUID); getErr == nil {
-		if reloaded.Work.Status != global.ExecutionStatusDone && reloaded.Work.Status != global.ExecutionStatusFailed {
-			errorMsg := reloaded.Work.Error
-			if errorMsg == "" {
-				errorMsg = fmt.Sprintf("dispatch ended in non-terminal state %q", reloaded.Work.Status)
+		// Dispatch is single-shot (unless stopped, below); any non-terminal state after executeTask
+		// (e.g. a buildPrompt failure that left the task in 'waiting' for retry)
+		// must be coerced to 'failed' so the callback and result file are correct.
+		if reloaded, _, getErr := r.tasks.GetTask(req.Project, task.UUID); getErr == nil && !run.stopRequested() {
+			if reloaded.Work.Status != global.ExecutionStatusDone && reloaded.Work.Status != global.ExecutionStatusFailed {
+				errorMsg := reloaded.Work.Error
+				if errorMsg == "" {
+					errorMsg = fmt.Sprintf("dispatch ended in non-terminal state %q", reloaded.Work.Status)
+				}
+				r.failTaskPreExecution(req.Project, reloaded, "dispatch_incomplete", errorMsg, nil)
 			}
-			r.failTaskPreExecution(req.Project, reloaded, "dispatch_incomplete", errorMsg, nil)
 		}
 	}
 
-	r.dispatchCallback(req.Project, path, notify)
-}
-
-// dispatchCallback loads the taskset and delivers the completion to the sink
-// (no-op when no sink is injected). Any errors are logged; fire-and-forget.
-func (r *Runner) dispatchCallback(project, path string, notify CompletionSink) {
-	if notify == nil {
-		return
+	notice := completionNotice{}
+	if run.endWork() {
+		// Stopped (task_stop): its task stays waiting; a task_run with the
+		// dispatch's path continues it.
+		r.giveBackAborted(req.Project, run)
+		rec := run.record()
+		r.logToProject(req.Project, fmt.Sprintf("Dispatch %s stopped by task_stop: its task stays waiting; %s.", shortRunID(rec.ID), continueHint(&rec)))
+		notice = stopNotice()
 	}
-	ts, err := r.tasks.GetTaskSet(project, path)
-	if err != nil {
-		r.logger.Errorf("Dispatch: failed to load taskset for callback: %v", err)
-		return
-	}
-	r.sendCallback(project, ts, notify)
+	r.deliverCompletions(req.Project, run, []string{path}, notify, notice)
 }

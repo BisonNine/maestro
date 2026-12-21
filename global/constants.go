@@ -71,6 +71,7 @@ const (
 	ToolTaskResultGet = "task_result_get"
 	ToolTaskReport    = "task_report"
 	ToolTaskDispatch  = "task_dispatch"
+	ToolTaskStop      = "task_stop"
 
 	// MCP Tool Names - Supervisor
 	ToolSupervisorUpdate = "supervisor_update"
@@ -151,6 +152,33 @@ const (
 	QAVerdictFail     = "fail"     // Work needs revision, send back to worker
 	QAVerdictEscalate = "escalate" // Cannot be resolved by QA, flag for escalation
 
+	// Run Record Constants (projects/<project>/runs/<run-id>.json)
+	RunKindRun               = "run"      // started by task_run
+	RunKindDispatch          = "dispatch" // started by task_dispatch
+	RunStateRunning          = "running"
+	RunStateResumePending    = "resume_pending"    // process stopped; resumes once its resume delay has passed
+	RunStateInterrupted      = "interrupted"       // process stopped; not being resumed (see the record's reason)
+	RunStateGivenUp          = "given_up"          // resume limit reached; its callers have been told
+	RunStateAwaitingDelivery = "awaiting_delivery" // finished; the host has not yet confirmed its notifications
+	RunStateStopped          = "stopped"           // process stopped, then task_stop: never resumed; its caller is told once
+	RunStateStopping         = "stopping"          // task_status only: a running run that task_stop asked to stop
+	RunStageWorker           = "worker"
+	RunStageQA               = "qa"
+	RunStageRevision         = "revision"
+	RunRecordSuffix          = ".json"
+	RunLockSuffix            = ".lock"
+	RunStopSuffix            = ".stop"      // a stop request (task_stop) for the run, for its process to see
+	RunStartLockName         = "start.lock" // serialises the cross-process "already running" check
+
+	// What task_stop did with a run or dispatch (StopInfo.State)
+	StopStateStopping         = "stopping"          // asked to stop: it ends once the calls out are back (or aborted)
+	StopStateAlreadyStopping  = "already_stopping"  // asked before, and still stopping
+	StopStateFinishing        = "finishing"         // its work was over: it ends with its normal completion
+	StopStateStopped          = "stopped"           // interrupted: marked stopped, never resumed
+	StopStateAlreadyStopped   = "already_stopped"   // interrupted and marked stopped before
+	StopStateAwaitingDelivery = "awaiting_delivery" // finished, awaiting the host's confirmation: left alone
+	StopStateGivenUp          = "given_up"          // interrupted and given up: not running, left alone
+
 	// Path Constants
 	MaxTaskPathDepth  = 3
 	TaskPathSeparator = "/"
@@ -169,6 +197,7 @@ const (
 	FilesDir        = "files"
 	LogsDir         = "logs"
 	ReportsDir      = "reports"
+	RunsDir         = "runs"
 
 	// List Schema Version
 	ListSchemaVersion = "1.0"
@@ -192,6 +221,10 @@ const (
 	// Limits: QA Iterations (billable LLM invocations for QA phase)
 	DefaultMaxQA = 2 // Default QA iterations per task
 	MaxQALimit   = 5 // Upper limit for QA iterations
+
+	// Runs: how many times Runner.Recover resumes an interrupted run before
+	// giving up on it, when RecoverOptions.MaxResumes is 0.
+	DefaultMaxRunResumes = 3
 
 	// Runner Default Values
 	DefaultMaxConcurrent     = 5

@@ -8,6 +8,7 @@ package projects
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"github.com/google/uuid"
 	"go.bison9.com/maestro/config"
 	"go.bison9.com/maestro/global"
+	"go.bison9.com/maestro/internal/runlock"
 	"go.bison9.com/maestro/logging"
 )
 
@@ -147,6 +149,15 @@ func validateProjectName(name string) error {
 	}
 	if !projectNameRegex.MatchString(name) {
 		return fmt.Errorf("invalid project name: must be alphanumeric with hyphens or underscores, cannot start with . or _")
+	}
+	return nil
+}
+
+// validateTaskLogName refuses a task name for a task log that is not a single
+// file-name component, so the log stays in the project's results directory.
+func validateTaskLogName(task string) error {
+	if strings.ContainsAny(task, `/\`) {
+		return fmt.Errorf("invalid task %q: must not contain / or \\", task)
 	}
 	return nil
 }
@@ -484,6 +495,13 @@ func (s *Service) Rename(project, newName string) error {
 		return fmt.Errorf("project already exists: %s", newName)
 	}
 
+	// No run or dispatch may be live, nor start until the move is done.
+	unlock, err := s.lockIdle(oldDir, project, "rename")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	// Rename directory
 	if err := os.Rename(oldDir, newDir); err != nil {
 		return fmt.Errorf("failed to rename project: %w", err)
@@ -521,6 +539,13 @@ func (s *Service) Delete(project string) error {
 		return fmt.Errorf("project not found: %s", project)
 	}
 
+	// No run or dispatch may be live, nor start until the removal is done.
+	unlock, err := s.lockIdle(projectDir, project, "delete")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	// Delete the directory recursively
 	if err := os.RemoveAll(projectDir); err != nil {
 		return fmt.Errorf("failed to delete project directory: %w", err)
@@ -528,6 +553,30 @@ func (s *Service) Delete(project string) error {
 
 	s.logger.Debugf("Deleted project: %s", project)
 	return nil
+}
+
+// lockIdle takes the project's run start lock, so that no run or dispatch
+// can start, and checks that none is in progress in any process: moving or
+// removing the directory under a live run would leave its record behind,
+// orphaned. The caller moves or removes the project, then calls unlock.
+func (s *Service) lockIdle(projectDir, project, action string) (unlock func(), err error) {
+	start, err := runlock.LockStart(projectDir, s.config.DirMode(), s.config.FileMode())
+	if err != nil {
+		if errors.Is(err, runlock.ErrProjectGone) {
+			return nil, fmt.Errorf("project not found: %s", project)
+		}
+		return nil, fmt.Errorf("failed to check for runs in progress: %w", err)
+	}
+	live, err := runlock.LiveRecords(filepath.Join(projectDir, global.RunsDir))
+	if err != nil {
+		_ = start.Unlock()
+		return nil, fmt.Errorf("failed to check for runs in progress: %w", err)
+	}
+	if len(live) > 0 {
+		_ = start.Unlock()
+		return nil, fmt.Errorf("cannot %s project: a run or dispatch is in progress for project: %s", action, project)
+	}
+	return func() { _ = start.Unlock() }, nil
 }
 
 // appendLogEntry appends a log entry to the project log file
@@ -576,6 +625,9 @@ func (s *Service) AppendLog(project, taskID, message string) error {
 
 	// If task ID is provided, log to task-specific log
 	if taskID != "" {
+		if err := validateTaskLogName(taskID); err != nil {
+			return err
+		}
 		// Task logs are stored with their results
 		taskLogPath := filepath.Join(s.getResultsDir(project), fmt.Sprintf("task-%s.log", taskID))
 
@@ -626,6 +678,9 @@ func (s *Service) GetLog(project, taskID string, limit, offset int) (*LogResult,
 
 	var logPath string
 	if taskID != "" {
+		if err := validateTaskLogName(taskID); err != nil {
+			return nil, err
+		}
 		logPath = filepath.Join(s.getResultsDir(project), fmt.Sprintf("task-%s.log", taskID))
 	} else {
 		logPath = s.getProjectLogPath(project)

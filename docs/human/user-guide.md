@@ -592,7 +592,7 @@ This is intentional behavior for reliability. In complex multi-tier workflows, t
 - You can check progress using `task_status` in a new session
 - Log files in `log.txt` show what happened
 
-**To stop a running task set early**, ask your AI to use the `runner_stop` command (if available) or wait for completion.
+**To stop a running task set early**, ask your AI to use `task_stop`. Nothing new starts; the model calls already out finish (or, with `force`, are aborted and not counted). Tasks not finished stay waiting, and a later `task_run` continues them.
 
 ---
 

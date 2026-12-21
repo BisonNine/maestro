@@ -1,6 +1,6 @@
 # Maestro
 
-Development status: Beta
+Status: released. Changes are recorded in `CHANGELOG.md`.
 
 A Go-based MCP (Model Context Protocol) server that provides general-purpose orchestration capabilities for LLMs. Maestro implements a three-domain architecture (Reference, Playbooks, Projects), project-scoped task management with automated runner execution, and multi-LLM dispatch functionality for complex, multi-step analysis workflows.
 
@@ -11,7 +11,7 @@ Stdio MCP transport is used to simplify local use and concurrency.
 1. Build: `go build -o maestro`
 2. Run: `./maestro` (creates default config on first run)
 3. Configure your MCP client to use Maestro as a stdio server
-4. Instruct the LLM: `Please use the Maestro reference tool to read readme.md and follow the instructions.`
+4. Instruct the LLM: `Please call the Maestro start_here tool and follow the instructions.`
 
 ## Features
 
@@ -127,13 +127,14 @@ Where active work happens with full project lifecycle support.
 ### Task Tools (10)
 Task management for projects with automated runner support.
 
-**Task Operations (7):**
+**Task Operations (8):**
 - `task_create` - Create a new task within a task set
 - `task_get` - Get a task by UUID or by path and ID
 - `task_list` - List tasks, optionally filtered by path, status, or type
 - `task_update` - Update task metadata, instructions, or prompts
 - `task_delete` - Delete a task by UUID
 - `task_run` - Run eligible tasks for a project
+- `task_stop` - Stop a run or dispatch in progress; its unfinished tasks wait for the next `task_run`
 - `task_status` - Get current status of tasks in a project
 
 **Task Results (3):**
@@ -253,14 +254,15 @@ file_get(source="project", project="my-project", path="imported/document.md")
 4. Call `task_run` to execute eligible tasks
 5. Use `task_results` or `task_report` to retrieve outputs
 
-**Important**: The runner is **synchronous** - `task_run` blocks until all eligible tasks complete. For large batches, consider using the `type` or `path` parameters to process tasks in groups.
+**Important**: `task_run` returns at once with the number of tasks queued; the tasks run in the background. Check progress with `task_status` (an embedding host also notifies the caller when the run ends), and stop the run with `task_stop`. For large batches, consider using the `type` or `path` parameters to process tasks in groups.
 
 The runner handles rate limiting, retries, and result aggregation automatically. Activity is logged to both the application log and the project log.
 
 ## Documentation
 
-- `reference/readme.md` - LLM workflow guidance
-- `docs/technical.md` - Full technical reference
+- `pkg/maestro/docs/ai/start.md` - LLM workflow guidance (served in the reference as `start.md`; the `start_here` tool returns it)
+- `docs/human/technical.md` - Full technical reference
+- `CHANGELOG.md` - Changes by version, starting with 0.5.16
 
 ## Development
 
@@ -268,11 +270,9 @@ The runner handles rate limiting, retries, and result aggregation automatically.
 go test ./...           # Run tests
 go fmt ./...            # Format code
 go vet ./...            # Check for issues
-./build-signed.sh       # Build with code signing (macOS)
+make build              # Build ./maestro
 ./test.sh               # Run comprehensive MCP tool tests
 ```
-
-**Note**: Use `./build-signed.sh` instead of `go build` on macOS to maintain consistent permissions across rebuilds.
 
 ## Architecture
 

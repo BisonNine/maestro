@@ -23,7 +23,6 @@ func (p *Provider) handleTaskRun(call *toolspec.ToolCall) (*toolspec.Result, err
 	project := parseString(call.Args, "project", "")
 	path := parseString(call.Args, "path", "")
 	taskType := parseString(call.Args, "type", "")
-	parallelStr := parseString(call.Args, "parallel", "")
 
 	p.logToolCall(global.ToolTaskRun, map[string]string{"project": project, "path": path})
 
@@ -35,25 +34,48 @@ func (p *Provider) handleTaskRun(call *toolspec.ToolCall) (*toolspec.Result, err
 		return &toolspec.Result{ForLLM: billingErr, IsError: true}, nil
 	}
 
-	// Build run request - parallel is optional override
+	// Build run request - parallel is an optional override (nil: the task
+	// set's setting)
 	runReq := &global.RunRequest{
-		Project: project,
-		Path:    path,
-		Type:    taskType,
-		Billing: billing,
+		Project:  project,
+		Path:     path,
+		Type:     taskType,
+		Billing:  billing,
+		Parallel: optionalBool(call.Args, "parallel"),
 	}
 
-	// Only set Parallel if explicitly provided
-	if parallelStr != "" {
-		parallelVal := parallelStr == "true"
-		runReq.Parallel = &parallelVal
-	}
+	target, sink, confirm := p.completionFor(call)
+	runReq.Target, runReq.ConfirmDelivery = target, confirm
 
-	result, err := p.runner.Run(call.Ctx, runReq, completionSink(call))
+	result, err := p.runner.Run(call.Ctx, runReq, sink)
 	if err != nil {
 		return &toolspec.Result{ForLLM: fmt.Sprintf("failed to run tasks: %v", err), IsError: true}, nil
 	}
 
+	return createJSONResult(result)
+}
+
+// handleTaskStop handles the task_stop MCP tool
+func (p *Provider) handleTaskStop(call *toolspec.ToolCall) (*toolspec.Result, error) {
+	project := parseString(call.Args, "project", "")
+	path := parseString(call.Args, "path", "")
+	force := parseBool(call.Args, "force", false)
+
+	p.logToolCall(global.ToolTaskStop, map[string]string{"project": project, "path": path, "force": fmt.Sprint(force)})
+
+	for name := range call.Args {
+		if name != "project" && name != "path" && name != "force" {
+			return &toolspec.Result{ForLLM: fmt.Sprintf("unknown argument: %s (task_stop takes project, path, and force)", name), IsError: true}, nil
+		}
+	}
+	if project == "" {
+		return nil, fmt.Errorf("%s", "project is required")
+	}
+
+	result, err := p.runner.Stop(project, path, force)
+	if err != nil {
+		return &toolspec.Result{ForLLM: fmt.Sprintf("failed to stop: %v", err), IsError: true}, nil
+	}
 	return createJSONResult(result)
 }
 
@@ -116,7 +138,7 @@ func (p *Provider) handleTaskResults(call *toolspec.ToolCall) (*toolspec.Result,
 		return &toolspec.Result{ForLLM: fmt.Sprintf("failed to get results: %v", err), IsError: true}, nil
 	}
 
-	return createJSONResult(result)
+	return createUntrustedJSONResult(global.SourceTaskResults, result)
 }
 
 // handleTaskResultGet handles the task_result_get MCP tool
@@ -176,7 +198,7 @@ func (p *Provider) handleTaskResultGet(call *toolspec.ToolCall) (*toolspec.Resul
 				WorkerErrorCode:        task.Work.ErrorCode,
 				QAEnabled:              task.QA.Enabled,
 			}
-			return createJSONResult(response)
+			return createUntrustedJSONResult(global.SourceTaskResults, response)
 		}
 		return &toolspec.Result{ForLLM: fmt.Sprintf("failed to read result file: %v", err), IsError: true}, nil
 	}
@@ -212,7 +234,7 @@ func (p *Provider) handleTaskResultGet(call *toolspec.ToolCall) (*toolspec.Resul
 		response.QAError = taskResult.QA.Error
 	}
 
-	return createJSONResult(response)
+	return createUntrustedJSONResult(global.SourceTaskResults, response)
 }
 
 // handleTaskReport handles the task_report MCP tool
@@ -229,6 +251,33 @@ func (p *Provider) handleTaskReport(call *toolspec.ToolCall) (*toolspec.Result, 
 
 	if project == "" {
 		return nil, fmt.Errorf("%s", "project is required")
+	}
+
+	switch format {
+	case "", "markdown", "md", "json":
+	default:
+		return &toolspec.Result{ForLLM: fmt.Sprintf("invalid format %q: must be one of markdown, md, json", format), IsError: true}, nil
+	}
+
+	switch qaVerdict {
+	case "", global.QAVerdictPass, global.QAVerdictFail, global.QAVerdictEscalate:
+	default:
+		return &toolspec.Result{ForLLM: fmt.Sprintf("invalid qa_verdict %q: must be one of pass, fail, escalate", qaVerdict), IsError: true}, nil
+	}
+	// qa_passed is shorthand for qa_verdict pass (true) or fail (false).
+	if raw, ok := call.Args["qa_passed"]; ok && raw != nil {
+		passed, ok := raw.(bool)
+		if !ok {
+			return &toolspec.Result{ForLLM: "qa_passed must be true or false", IsError: true}, nil
+		}
+		implied := global.QAVerdictFail
+		if passed {
+			implied = global.QAVerdictPass
+		}
+		if qaVerdict != "" && qaVerdict != implied {
+			return &toolspec.Result{ForLLM: fmt.Sprintf("qa_passed=%t means qa_verdict %q, but qa_verdict is %q: give one of them", passed, implied, qaVerdict), IsError: true}, nil
+		}
+		qaVerdict = implied
 	}
 
 	// Build filter
@@ -298,9 +347,7 @@ func (p *Provider) handleTaskReport(call *toolspec.ToolCall) (*toolspec.Result, 
 	switch format {
 	case "json":
 		content, err = reporter.GenerateJSON(report)
-	case "markdown", "md":
-		content, err = reporter.GenerateHierarchicalMarkdown(report)
-	default:
+	default: // markdown, md, or empty
 		content, err = reporter.GenerateHierarchicalMarkdown(report)
 	}
 
@@ -315,5 +362,5 @@ func (p *Provider) handleTaskReport(call *toolspec.ToolCall) (*toolspec.Result, 
 		}
 	}
 
-	return &toolspec.Result{ForLLM: content}, nil
+	return &toolspec.Result{ForLLM: global.WrapUntrusted(global.SourceReport, content)}, nil
 }

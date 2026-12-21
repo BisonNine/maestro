@@ -7,7 +7,7 @@
 {{if .document_verification}}
 | # | Document | Section | Exists | Supports |
 |---|----------|---------|--------|----------|
-{{range .document_verification}}- | {{.evidence_num}} | {{.document}} | {{.section}} | {{if .exists}}✅{{else}}❌{{end}} | {{if .supports_finding}}✅{{else}}❌{{end}} |
+{{range .document_verification}}| {{.evidence_num}} | {{.document}} | {{.section}} | {{if .exists}}✅{{else}}❌{{end}} | {{if .supports_finding}}✅{{else}}❌{{end}} |
 {{end}}
 {{else}}
 *No document verification data available*
@@ -43,5 +43,5 @@ TEMPLATE NOTES:
   - issues: Array of issues found (empty if none)
 - Document verification table should ALWAYS be shown
 - This template is rendered for ALL QA-enabled tasks, not just failures
-- Task metadata is available as _task_id, _task_title, _task_type, _qa_verdict
+- Task metadata is available as _task_id, _task_title, _task_type, _task_status, _qa_enabled, _qa_verdict
 -->

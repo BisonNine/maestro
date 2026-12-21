@@ -9,6 +9,7 @@ import (
 	"go.bison9.com/agent/toolspec"
 
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -43,16 +44,16 @@ func (p *Provider) handleTaskSetCreate(call *toolspec.ToolCall) (*toolspec.Resul
 		return nil, fmt.Errorf("%s", "title is required")
 	}
 
-	// Validate limits if provided
+	// Validate limits if provided; 0 means the default
 	var limits global.Limits
-	if maxWorker > 0 {
+	if maxWorker != 0 {
 		validated, err := global.ValidateMaxWorker(maxWorker)
 		if err != nil {
 			return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 		}
 		limits.MaxWorker = validated
 	}
-	if maxQA > 0 {
+	if maxQA != 0 {
 		validated, err := global.ValidateMaxQA(maxQA)
 		if err != nil {
 			return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
@@ -71,14 +72,8 @@ func (p *Provider) handleTaskSetCreate(call *toolspec.ToolCall) (*toolspec.Resul
 		}
 	}
 
-	// Validate QA response schema if provided
-	if qaResponseTemplate != "" {
-		schemaContent := p.loadSchemaContent(qaResponseTemplate)
-		if schemaContent != "" {
-			if err := templatespkg.ValidateQASchema(schemaContent); err != nil {
-				return &toolspec.Result{ForLLM: fmt.Sprint("invalid qa_response_template: " + err.Error()), IsError: true}, nil
-			}
-		}
+	if res := p.checkQAResponseTemplate(project, qaResponseTemplate); res != nil {
+		return res, nil
 	}
 
 	skipValidation := parseBool(call.Args, "skip_validation", false)
@@ -111,7 +106,7 @@ func (p *Provider) handleTaskSetGet(call *toolspec.ToolCall) (*toolspec.Result, 
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
 
-	return createJSONResult(taskSet)
+	return createUntrustedJSONResult(global.SourceTaskRecords, taskSet)
 }
 
 // handleTaskSetList handles the taskset_list MCP tool
@@ -130,7 +125,7 @@ func (p *Provider) handleTaskSetList(call *toolspec.ToolCall) (*toolspec.Result,
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
 
-	return createJSONResult(result)
+	return createUntrustedJSONResult(global.SourceTaskRecords, result)
 }
 
 // handleTaskSetUpdate handles the taskset_update MCP tool
@@ -139,9 +134,9 @@ func (p *Provider) handleTaskSetUpdate(call *toolspec.ToolCall) (*toolspec.Resul
 	path := parseString(call.Args, "path", "")
 	titleStr := parseString(call.Args, "title", "")
 	descriptionStr := parseString(call.Args, "description", "")
-	parallelStr := parseString(call.Args, "parallel", "")
-	maxWorkerVal := int(parseFloat64(call.Args, "max_worker", -1))
-	maxQAVal := int(parseFloat64(call.Args, "max_qa", -1))
+	// NaN marks a limit that was not given, so a negative one is validated.
+	maxWorkerArg := parseFloat64(call.Args, "max_worker", math.NaN())
+	maxQAArg := parseFloat64(call.Args, "max_qa", math.NaN())
 	workerResponseTemplate := parseString(call.Args, "worker_response_template", "")
 	workerReportTemplate := parseString(call.Args, "worker_report_template", "")
 	qaResponseTemplate := parseString(call.Args, "qa_response_template", "")
@@ -157,7 +152,7 @@ func (p *Provider) handleTaskSetUpdate(call *toolspec.ToolCall) (*toolspec.Resul
 	}
 
 	var title, description *string
-	var parallel *bool
+	parallel := optionalBool(call.Args, "parallel")
 	var limits *global.Limits
 	if titleStr != "" {
 		title = &titleStr
@@ -165,23 +160,19 @@ func (p *Provider) handleTaskSetUpdate(call *toolspec.ToolCall) (*toolspec.Resul
 	if descriptionStr != "" {
 		description = &descriptionStr
 	}
-	if parallelStr != "" {
-		parallelVal := parallelStr == "true"
-		parallel = &parallelVal
-	}
 
 	// Handle limits updates
-	if maxWorkerVal >= 0 || maxQAVal >= 0 {
+	if !math.IsNaN(maxWorkerArg) || !math.IsNaN(maxQAArg) {
 		limits = &global.Limits{}
-		if maxWorkerVal >= 0 {
-			validated, err := global.ValidateMaxWorker(maxWorkerVal)
+		if !math.IsNaN(maxWorkerArg) {
+			validated, err := global.ValidateMaxWorker(int(maxWorkerArg))
 			if err != nil {
 				return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 			}
 			limits.MaxWorker = validated
 		}
-		if maxQAVal >= 0 {
-			validated, err := global.ValidateMaxQA(maxQAVal)
+		if !math.IsNaN(maxQAArg) {
+			validated, err := global.ValidateMaxQA(int(maxQAArg))
 			if err != nil {
 				return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 			}
@@ -200,23 +191,12 @@ func (p *Provider) handleTaskSetUpdate(call *toolspec.ToolCall) (*toolspec.Resul
 		}
 	}
 
-	// Validate QA response schema if being updated
-	if qaResponseTemplate != "" {
-		schemaContent := p.loadSchemaContent(qaResponseTemplate)
-		if schemaContent != "" {
-			if err := templatespkg.ValidateQASchema(schemaContent); err != nil {
-				return &toolspec.Result{ForLLM: fmt.Sprint("invalid qa_response_template: " + err.Error()), IsError: true}, nil
-			}
-		}
+	if res := p.checkQAResponseTemplate(project, qaResponseTemplate); res != nil {
+		return res, nil
 	}
 
 	// Handle skip_validation update
-	var skipValidation *bool
-	skipValidationStr := parseString(call.Args, "skip_validation", "")
-	if skipValidationStr != "" {
-		skipValidationVal := skipValidationStr == "true"
-		skipValidation = &skipValidationVal
-	}
+	skipValidation := optionalBool(call.Args, "skip_validation")
 
 	// Handle callback_url update
 	var callbackURL *string
@@ -247,7 +227,9 @@ func (p *Provider) handleTaskSetDelete(call *toolspec.ToolCall) (*toolspec.Resul
 		return nil, fmt.Errorf("%s", "path is required")
 	}
 
-	if err := p.tasks.DeleteTaskSet(project, path); err != nil {
+	if err := p.runner.WithTaskSetIdle(project, path, "delete task set", func() error {
+		return p.tasks.DeleteTaskSet(project, path)
+	}); err != nil {
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
 
@@ -280,7 +262,13 @@ func (p *Provider) handleTaskSetReset(call *toolspec.ToolCall) (*toolspec.Result
 		return nil, fmt.Errorf("%s", "mode is required: specify 'all' to reset all tasks, 'failed' to reset only failed tasks or 'escalated' to reset only escalated tasks")
 	}
 
-	taskSet, resetCount, err := p.tasks.ResetTaskSet(project, path, mode, deleteResults)
+	var taskSet *global.TaskSet
+	var resetCount int
+	err := p.runner.WithTaskSetIdle(project, path, "reset task set", func() error {
+		var err error
+		taskSet, resetCount, err = p.tasks.ResetTaskSet(project, path, mode, deleteResults)
+		return err
+	})
 	if err != nil {
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
@@ -429,7 +417,7 @@ func (p *Provider) handleTaskGet(call *toolspec.ToolCall) (*toolspec.Result, err
 			"path":                     taskSetPath,
 			"worker_response_template": taskset.WorkerResponseTemplate,
 		}
-		return createJSONResult(result)
+		return createUntrustedJSONResult(global.SourceTaskRecords, result)
 	}
 
 	if path != "" && taskID >= 0 {
@@ -446,7 +434,7 @@ func (p *Provider) handleTaskGet(call *toolspec.ToolCall) (*toolspec.Result, err
 			"task":                     task,
 			"worker_response_template": taskset.WorkerResponseTemplate,
 		}
-		return createJSONResult(result)
+		return createUntrustedJSONResult(global.SourceTaskRecords, result)
 	}
 
 	return &toolspec.Result{ForLLM: "either uuid or (path and id) is required", IsError: true}, nil
@@ -472,7 +460,7 @@ func (p *Provider) handleTaskList(call *toolspec.ToolCall) (*toolspec.Result, er
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
 
-	return createJSONResult(result)
+	return createUntrustedJSONResult(global.SourceTaskRecords, result)
 }
 
 // taskUpdateWorkStatuses are the values task_update accepts for work_status.
@@ -617,7 +605,11 @@ func (p *Provider) handleTaskDelete(call *toolspec.ToolCall) (*toolspec.Result, 
 		return nil, fmt.Errorf("%s", "uuid is required")
 	}
 
-	if err := p.tasks.DeleteTask(project, taskUUID); err != nil {
+	_, path, err := p.tasks.GetTask(project, taskUUID)
+	if err == nil {
+		err = p.runner.WithTaskIdle(project, path, func() error { return p.tasks.DeleteTask(project, taskUUID) })
+	}
+	if err != nil {
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
 
@@ -687,36 +679,24 @@ func (p *Provider) validateInstructionsFile(project, instructionsFile, instructi
 	}
 }
 
-// loadSchemaContent loads schema content from a path.
-// The path format determines the source:
-// - "playbook-name/path/file.json" -> load from playbook
-// - If it starts with '{' -> treat as inline JSON schema
-// - Otherwise -> return empty (cannot validate without project context)
-func (p *Provider) loadSchemaContent(schemaPath string) string {
-	if schemaPath == "" {
-		return ""
+// checkQAResponseTemplate refuses a qa_response_template that task_run would
+// not find (it is looked up as task_run looks it up: playbook, project, then
+// reference) or that is not a valid QA response schema. It returns nil when
+// ref is empty or acceptable, and when the project does not exist, which the
+// task set call itself reports.
+func (p *Provider) checkQAResponseTemplate(project, ref string) *toolspec.Result {
+	if ref == "" || !p.tasks.ProjectExists(project) {
+		return nil
 	}
-
-	// Check if it's an inline JSON schema
-	if strings.HasPrefix(strings.TrimSpace(schemaPath), "{") {
-		return schemaPath
+	// An empty file counts as missing, as task_run counts it.
+	schema, err := p.runner.ResponseSchema(project, ref)
+	if err != nil || schema == "" {
+		return &toolspec.Result{ForLLM: "qa_response_template not found: " + ref + " (looked in the playbook, the project's files, and the reference)", IsError: true}
 	}
-
-	// Check if it's a playbook path (contains '/')
-	if strings.Contains(schemaPath, "/") {
-		parts := strings.SplitN(schemaPath, "/", 2)
-		if len(parts) == 2 && p.playbooks != nil {
-			playbookName := parts[0]
-			path := parts[1]
-			if item, err := p.playbooks.GetFile(playbookName, path, 0, 0); err == nil {
-				return item.Content
-			}
-		}
+	if err := templatespkg.ValidateQASchema(schema); err != nil {
+		return &toolspec.Result{ForLLM: "invalid qa_response_template: " + err.Error(), IsError: true}
 	}
-
-	// Cannot load from project files at task set creation time
-	// (we don't have project context yet, and project files may not exist)
-	return ""
+	return nil
 }
 
 // handleTaskDispatch handles the task_dispatch MCP tool.
@@ -765,7 +745,10 @@ func (p *Provider) handleTaskDispatch(call *toolspec.ToolCall) (*toolspec.Result
 		Billing:                billing,
 	}
 
-	result, err := p.runner.RunDispatch(call.Ctx, dispatchReq, completionSink(call))
+	target, sink, confirm := p.completionFor(call)
+	dispatchReq.Target, dispatchReq.ConfirmDelivery = target, confirm
+
+	result, err := p.runner.RunDispatch(call.Ctx, dispatchReq, sink)
 	if err != nil {
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}

@@ -45,6 +45,24 @@ type HostDeps struct {
 	// use it for tasks given no code; it is called while the tool call is
 	// handled, not when the tasks later run.
 	Billing func(ctx context.Context) string
+	// CompletionTarget, when set, is called while task_run or task_dispatch
+	// is handled. What it returns identifies the caller to the host (opaque to
+	// Maestro); it is stored with the run, handed back by Runner.Recover after
+	// a restart (RunInfo.Target), and given to Deliver.
+	CompletionTarget func(call *toolspec.ToolCall) json.RawMessage
+	// Deliver, when set together with CompletionTarget, delivers the
+	// completion notifications of task_run and task_dispatch in place of
+	// call.Notify, and makes them durable: a run is kept until the host calls
+	// Runner.Delivered(d.Project, d.RunID, d.Path) for each notification, and
+	// one not confirmed before a restart is handed over again by
+	// Runner.Recover. Build Recover's Attachment.Notify with CompletionSink.
+	//
+	// Delivery is at least once: after a restart a notification may be handed
+	// over again (same run id and path), never lost. Deliver is called
+	// synchronously on the run's goroutine or on the goroutine calling
+	// Runner.Recover, so that caller must not hold a lock Deliver needs.
+	// Runner.Delivered may be called on any Runner on the same base directory.
+	Deliver func(Delivery)
 }
 
 // Provider implements toolspec.ToolProvider for Maestro.
@@ -61,6 +79,8 @@ type Provider struct {
 	markNonDestructive bool
 	hostDispatched     bool
 	knowledge          bool // a knowledge source is set: the knowledge parameter is offered
+	completionTarget   func(call *toolspec.ToolCall) json.RawMessage
+	deliver            func(Delivery)
 	deps               toolspec.Deps
 }
 
@@ -93,6 +113,8 @@ func (p *Provider) RegisterTools(deps toolspec.Deps) []toolspec.ToolDefinition {
 		importAllowed = hd.ImportAllowed
 		knowledgeSrc = hd.Knowledge
 		hostBilling = hd.Billing
+		p.completionTarget = hd.CompletionTarget
+		p.deliver = hd.Deliver
 	} else if l, ok := deps.Host.(*logging.Logger); ok && l != nil {
 		// Fallback for previous implementation
 		p.logger = l
@@ -180,7 +202,7 @@ func (p *Provider) RegisterTools(deps toolspec.Deps) []toolspec.ToolDefinition {
 			defs = withToolParamDescription(defs, global.ToolFileImport, "source", hostImportSourceDescription)
 		}
 	}
-	return defs
+	return withArgTypeChecks(defs)
 }
 
 // hostImportSourceDescription replaces file_import's "anywhere on the
@@ -262,6 +284,20 @@ func createJSONResult(data interface{}) (*toolspec.Result, error) {
 	return &toolspec.Result{ForLLM: string(b)}, nil
 }
 
+// createUntrustedJSONResult is createJSONResult for a result that carries
+// text from a model, a file or a command: the whole JSON payload is one
+// untrusted block from source (global.WrapUntrusted), as the agent SDK's own
+// tools do. The JSON inside is unchanged, so a client that parses the result
+// takes it out with untrusted.Unwrap first.
+func createUntrustedJSONResult(source string, data interface{}) (*toolspec.Result, error) {
+	res, err := createJSONResult(data)
+	if err != nil || res.IsError {
+		return res, err
+	}
+	res.ForLLM = global.WrapUntrusted(source, res.ForLLM)
+	return res, nil
+}
+
 func parseString(args map[string]any, key string, def string) string {
 	if val, ok := args[key]; ok {
 		if s, ok := val.(string); ok {
@@ -271,32 +307,37 @@ func parseString(args map[string]any, key string, def string) string {
 	return def
 }
 
+// parseFloat64 reads a number argument in the forms toFloat64 accepts.
 func parseFloat64(args map[string]any, key string, def float64) float64 {
-	if val, ok := args[key]; ok {
-		switch v := val.(type) {
-		case float64:
-			return v
-		case float32:
-			return float64(v)
-		case int:
-			return float64(v)
-		case string:
-			if f, err := strconv.ParseFloat(v, 64); err == nil {
-				return f
-			}
-		}
+	if f, ok := toFloat64(args[key]); ok {
+		return f
 	}
 	return def
 }
 
+// optionalBool reads an optional boolean argument in the forms toBool
+// accepts; nil means it was left out (absent, null, or empty text).
+func optionalBool(args map[string]any, key string) *bool {
+	if b, ok := toBool(args[key]); ok {
+		return &b
+	}
+	return nil
+}
+
+// completeFilterArg reads the optional complete filter of list_get_summary and
+// list_item_search as the lists service takes it: "true", "false", or ""
+// for no filter.
+func completeFilterArg(args map[string]any) string {
+	if b := optionalBool(args, "complete"); b != nil {
+		return strconv.FormatBool(*b)
+	}
+	return ""
+}
+
+// parseBool reads a boolean argument in the forms toBool accepts.
 func parseBool(args map[string]any, key string, def bool) bool {
-	if val, ok := args[key]; ok {
-		if b, ok := val.(bool); ok {
-			return b
-		}
-		if s, ok := val.(string); ok {
-			return strings.ToLower(s) == "true"
-		}
+	if b, ok := toBool(args[key]); ok {
+		return b
 	}
 	return def
 }

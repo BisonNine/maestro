@@ -9,6 +9,7 @@ package reporting
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -35,15 +36,69 @@ func (f ContentLoaderFunc) GetContent(path string) (string, error) {
 	return f(path)
 }
 
+// Loaders are the sources template and schema files are looked up in.
+// Playbook accepts paths of the form "playbook-name/path/to/file"; Project
+// reads a project's files; Reference reads the reference, which holds the
+// shipped defaults. A nil loader is skipped.
+type Loaders struct {
+	Playbook  ContentLoader
+	Project   ContentLoader
+	Reference ContentLoader
+}
+
+// ErrNotFound marks a file that no source has.
+var ErrNotFound = errors.New("not found")
+
+// namedLoader is one source of a lookup.
+type namedLoader struct {
+	name   string
+	loader ContentLoader
+}
+
+// sources returns the sources path is looked up in, in order: the playbook
+// (for a playbook-name/file path), the project, then the reference. The
+// first source that has the file wins, so an operator's own file always wins
+// over a shipped default of the same path. This is the one lookup order for
+// report templates, template manifests, and response schemas.
+func (l Loaders) sources(path string) []namedLoader {
+	var out []namedLoader
+	if l.Playbook != nil && strings.Contains(path, "/") {
+		out = append(out, namedLoader{"playbook", l.Playbook})
+	}
+	if l.Project != nil {
+		out = append(out, namedLoader{"project", l.Project})
+	}
+	if l.Reference != nil {
+		out = append(out, namedLoader{"reference", l.Reference})
+	}
+	return out
+}
+
+// Find returns the content of path from the first source that has it, or an
+// error wrapping ErrNotFound.
+func (l Loaders) Find(path string) (string, error) {
+	for _, src := range l.sources(path) {
+		if content, err := src.loader.GetContent(path); err == nil {
+			return content, nil
+		}
+	}
+	return "", fmt.Errorf("%w: %s", ErrNotFound, path)
+}
+
 // Reporter generates reports from task results
 type Reporter struct {
-	logger          *logging.Logger
-	projectLoader   ContentLoader
-	playbookLoader  ContentLoader // accepts paths in format "playbook-name/path/to/file"
-	referenceLoader ContentLoader
-	templateCache   map[string]*template.Template
-	dirMode         fs.FileMode
-	fileMode        fs.FileMode
+	logger        *logging.Logger
+	loaders       Loaders
+	templateCache map[string]*template.Template
+	dirMode       fs.FileMode
+	fileMode      fs.FileMode
+}
+
+// WithLoaders sets all three content loaders at once.
+func WithLoaders(l Loaders) Option {
+	return func(r *Reporter) {
+		r.loaders = l
+	}
 }
 
 // Option configures a Reporter
@@ -52,7 +107,7 @@ type Option func(*Reporter)
 // WithProjectLoader sets the project content loader
 func WithProjectLoader(loader ContentLoader) Option {
 	return func(r *Reporter) {
-		r.projectLoader = loader
+		r.loaders.Project = loader
 	}
 }
 
@@ -60,14 +115,14 @@ func WithProjectLoader(loader ContentLoader) Option {
 // The loader receives paths in format "playbook-name/path/to/file".
 func WithPlaybookLoader(loader ContentLoader) Option {
 	return func(r *Reporter) {
-		r.playbookLoader = loader
+		r.loaders.Playbook = loader
 	}
 }
 
 // WithReferenceLoader sets the reference content loader
 func WithReferenceLoader(loader ContentLoader) Option {
 	return func(r *Reporter) {
-		r.referenceLoader = loader
+		r.loaders.Reference = loader
 	}
 }
 
@@ -101,48 +156,33 @@ func New(logger *logging.Logger, opts ...Option) *Reporter {
 	return r
 }
 
-// loadTemplate loads and parses a template from the specified source
-func (r *Reporter) loadTemplate(templatePath, source string) (*template.Template, error) {
-	cacheKey := source + ":" + templatePath
-	if tmpl, ok := r.templateCache[cacheKey]; ok {
+// findContent returns the content of templatePath from the first source
+// that has it.
+func (r *Reporter) findContent(templatePath string) (string, error) {
+	return r.loaders.Find(templatePath)
+}
+
+// findTemplate loads and parses templatePath from the first source that has
+// it. A template that is found but does not parse is an error: a later
+// source never stands in for it.
+func (r *Reporter) findTemplate(templatePath string) (*template.Template, error) {
+	for _, src := range r.loaders.sources(templatePath) {
+		cacheKey := src.name + ":" + templatePath
+		if tmpl, ok := r.templateCache[cacheKey]; ok {
+			return tmpl, nil
+		}
+		content, err := src.loader.GetContent(templatePath)
+		if err != nil {
+			continue
+		}
+		tmpl, err := template.New(templatePath).Funcs(templateFuncs()).Parse(content)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse template %s from %s: %w", templatePath, src.name, err)
+		}
+		r.templateCache[cacheKey] = tmpl
 		return tmpl, nil
 	}
-
-	var content string
-	var err error
-
-	switch source {
-	case "project":
-		if r.projectLoader == nil {
-			return nil, fmt.Errorf("project loader not configured")
-		}
-		content, err = r.projectLoader.GetContent(templatePath)
-	case "playbook":
-		// Path format: "playbook-name/path/to/template.md"
-		if r.playbookLoader == nil {
-			return nil, fmt.Errorf("playbook loader not configured")
-		}
-		content, err = r.playbookLoader.GetContent(templatePath)
-	case "reference":
-		if r.referenceLoader == nil {
-			return nil, fmt.Errorf("reference loader not configured")
-		}
-		content, err = r.referenceLoader.GetContent(templatePath)
-	default:
-		return nil, fmt.Errorf("unknown template source: %s", source)
-	}
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to load template: %w", err)
-	}
-
-	tmpl, err := template.New(templatePath).Funcs(templateFuncs()).Parse(content)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse template: %w", err)
-	}
-
-	r.templateCache[cacheKey] = tmpl
-	return tmpl, nil
+	return nil, fmt.Errorf("%w: %s", ErrNotFound, templatePath)
 }
 
 // templateFuncs returns custom template functions
@@ -193,29 +233,11 @@ func (r *Reporter) LoadTemplateConfigs(templatePath string) []global.ReportTempl
 
 // loadTemplateManifest loads a JSON template manifest file
 func (r *Reporter) loadTemplateManifest(manifestPath string) []global.ReportTemplateConfig {
-	var content string
-	var err error
-
-	// Try playbook loader first if path has components
-	if r.playbookLoader != nil && strings.Contains(manifestPath, "/") {
-		content, err = r.playbookLoader.GetContent(manifestPath)
-		if err != nil && r.logger != nil {
-			r.logger.Debugf("Failed to load manifest from playbook: %v", err)
+	content, err := r.findContent(manifestPath)
+	if err != nil {
+		if r.logger != nil {
+			r.logger.Warnf("Failed to load template manifest %s: %v", manifestPath, err)
 		}
-	}
-
-	// Fall back to project loader
-	if content == "" && r.projectLoader != nil {
-		content, err = r.projectLoader.GetContent(manifestPath)
-		if err != nil {
-			if r.logger != nil {
-				r.logger.Warnf("Failed to load template manifest %s: %v", manifestPath, err)
-			}
-			return nil
-		}
-	}
-
-	if content == "" {
 		return nil
 	}
 
@@ -240,50 +262,24 @@ func (r *Reporter) loadTemplateManifest(manifestPath string) []global.ReportTemp
 	return configs
 }
 
-// RenderWithTemplate renders a task result using the configured template
-// It determines the template source based on path format:
-// - Paths in format "playbook-name/path/file.md" are loaded from playbooks
-// - Other paths are loaded from the project
-// If playbook loading fails, it falls back to project loading.
+// RenderWithTemplate renders a task result using the configured template,
+// found as templateSources describes. Without a template, or when the
+// template cannot be found, parsed, or executed, it returns the raw result.
 func (r *Reporter) RenderWithTemplate(task TaskReport, templatePath string) string {
-	if templatePath == "" {
-		return task.WorkResult
-	}
-
-	// Convention: paths with at least two components (playbook-name/path) try playbook first
-	// if the playbook loader is configured
-	if r.playbookLoader != nil && strings.Contains(templatePath, "/") {
-		result := r.renderTaskResult(task, templatePath, "playbook")
-		if result != task.WorkResult {
-			return result
-		}
-		// Playbook loading failed, try project
-	}
-
-	return r.renderTaskResult(task, templatePath, "project")
+	return r.renderTaskResult(task, templatePath)
 }
 
 // RenderQAWithTemplate renders a QA result using the configured QA template
 // It follows the same path resolution as RenderWithTemplate.
 func (r *Reporter) RenderQAWithTemplate(task TaskReport, templatePath string) string {
-	if templatePath == "" || task.QAResult == "" {
+	if task.QAResult == "" {
 		return task.QAResult
 	}
-
-	// Convention: paths with at least two components (playbook-name/path) try playbook first
-	if r.playbookLoader != nil && strings.Contains(templatePath, "/") {
-		result := r.renderQAResult(task, templatePath, "playbook")
-		if result != task.QAResult {
-			return result
-		}
-		// Playbook loading failed, try project
-	}
-
-	return r.renderQAResult(task, templatePath, "project")
+	return r.renderQAResult(task, templatePath)
 }
 
 // renderQAResult renders a QA result using its template or returns raw result
-func (r *Reporter) renderQAResult(task TaskReport, templatePath, templateSource string) string {
+func (r *Reporter) renderQAResult(task TaskReport, templatePath string) string {
 	if templatePath == "" {
 		return task.QAResult
 	}
@@ -303,10 +299,11 @@ func (r *Reporter) renderQAResult(task TaskReport, templatePath, templateSource 
 	data["_task_title"] = task.Title
 	data["_task_type"] = task.Type
 	data["_task_status"] = task.WorkStatus
+	data["_qa_enabled"] = task.QAEnabled
 	data["_qa_verdict"] = task.QAVerdict
 
 	// Load and execute template
-	tmpl, err := r.loadTemplate(templatePath, templateSource)
+	tmpl, err := r.findTemplate(templatePath)
 	if err != nil {
 		if r.logger != nil {
 			r.logger.Warnf("Task %d: Failed to load QA template %s: %v", task.ID, templatePath, err)
@@ -326,7 +323,7 @@ func (r *Reporter) renderQAResult(task TaskReport, templatePath, templateSource 
 }
 
 // renderTaskResult renders a task result using its template or returns raw result
-func (r *Reporter) renderTaskResult(task TaskReport, templatePath, templateSource string) string {
+func (r *Reporter) renderTaskResult(task TaskReport, templatePath string) string {
 	// If no template specified, return raw result
 	if templatePath == "" {
 		return task.WorkResult
@@ -347,6 +344,7 @@ func (r *Reporter) renderTaskResult(task TaskReport, templatePath, templateSourc
 	data["_task_title"] = task.Title
 	data["_task_type"] = task.Type
 	data["_task_status"] = task.WorkStatus
+	data["_qa_enabled"] = task.QAEnabled
 	data["_qa_verdict"] = task.QAVerdict
 
 	// Add QA result as parsed JSON for template access
@@ -358,7 +356,7 @@ func (r *Reporter) renderTaskResult(task TaskReport, templatePath, templateSourc
 	}
 
 	// Load and execute template
-	tmpl, err := r.loadTemplate(templatePath, templateSource)
+	tmpl, err := r.findTemplate(templatePath)
 	if err != nil {
 		if r.logger != nil {
 			r.logger.Warnf("Task %d: Failed to load template %s: %v", task.ID, templatePath, err)
