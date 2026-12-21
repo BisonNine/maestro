@@ -1122,13 +1122,16 @@ What happens next depends on the host:
 
 - **Stand-alone Maestro** marks the run interrupted at start-up with the
   reason `automatic resume is off; call task_run to continue` and never
-  resumes it by itself. `task_run` continues the work.
+  resumes it by itself. `task_run` continues the work (see below for a
+  dispatch).
 - **An embedding host** that calls `Runner.Recover` with `Resume: true`
   (see "Host API for recovery" below) resumes the run with its original caller, up to
   `MaxResumes` times (default 3). After that the run is **given up**: the
   caller gets one notification with event `interrupted`, `error_code`
   `run_interrupted` and the reason `gave up after <n> interrupted resumes`,
-  and the record stays until a `task_run` covers it. A host that does not
+  and the record stays until a `task_run` takes it over. A run at its limit
+  whose tasks were all done (it stopped while reporting) is not given up: it
+  sends its normal completion and ends. A host that does not
   call `Recover` gets the stand-alone behaviour only when a `task_run`
   supersedes the record (below); nothing is marked at start-up.
 
@@ -1137,18 +1140,41 @@ when the project's status is `cancelled` (reason `the project is cancelled`),
 or when the host declines it (the host's reason). A record whose task sets
 were all deleted is removed.
 
-A `task_run` whose path covers every task set of an interrupted run (same
-type, path a prefix of each) **supersedes** it: the cut-off call is given
-back, the new run takes over the task sets the old run had not reported on
-yet and reports on them (also when it finds no task left to run), and then
-the old record is removed and the log says `Interrupted run <id> superseded
-by a new run`. A task set the old run had already reported on is reported
-on again only if the new run does work in it. The new run records the old
-run's task sets and id before the old record goes, so if its process stops
-in between, `Recover` removes the old record and resumes the new run. An
-old record that cannot be removed at once (another process is looking at
-it) is removed when the new run ends. A `task_run` that is refused (for example by template
-validation) or that does not cover the interrupted run leaves it as it was.
+A `task_run` **takes over** the task sets of an interrupted run that are
+under its path (if it has a type, only from a run of the same type): the
+cut-off call is given back, and the new run reports on those of them the old
+run had not reported on yet (also when it finds no task left to run). A task
+set the old run had already reported on is reported on again only if the new
+run does work in it. The sets taken over are taken out of the old record, so
+the old run never reports on them again; when nothing is left that it owes,
+its record is removed and the log says `Interrupted run <id> superseded by a
+new run`, otherwise the log says `Interrupted run <id>: some of its task sets
+were taken over by a new run; it keeps <sets>`. The new run records the old
+run's id before the old record changes, so if its process stops in between,
+`Recover` finishes the change. An old record that cannot be changed at once
+(another process is looking at it) is changed when the new run ends; so is
+one the new run could not take over when it started because a `Recover` was
+looking at it, for the task sets the new run did work in. A `task_run` that
+is refused (for example by template validation) leaves the interrupted run
+as it was.
+
+A dispatch belongs to whoever dispatched it. A `task_run` never takes over
+an interrupted dispatch and never runs its task, whatever its path, unless
+the `task_run` names exactly the dispatch's path (`dispatch/<id>`, the
+`path` `task_status` shows for it). That is how a stand-alone interrupted
+dispatch is continued. The completion then goes to the caller of that
+`task_run`, not to the dispatch's caller: the process that dispatched it,
+and whatever it was to tell, are gone. An embedding host resumes or gives up
+an interrupted dispatch with its own caller, unless a `task_run` names its
+path first. A dispatch that stopped before its task was created (the
+`task_dispatch` call had not returned, so nobody knows of it) is removed by
+`Recover`, with its empty task set, and nobody is told.
+
+An interrupted run stays listed in `task_status` until it is resumed, given
+up and taken over, or taken over. Stand-alone, call `task_run` for the
+project with no path and no type to take over every interrupted run (it
+runs whatever tasks are waiting); for an interrupted dispatch, call
+`task_run` with its path.
 
 Every run that does work tells whoever started it when it ends, once per
 task set it owes, whatever earlier runs of the same task sets sent (for
@@ -1156,8 +1182,7 @@ example a give-up notice, or a run that failed its pre-flight check). A
 resumed run does not repeat a task set it reported on before the restart.
 
 A `task_run` does not run the task of a dispatch in progress, even when its
-path covers the dispatch's task set; an interrupted dispatch is continued by
-a covering `task_run` as above. From its second round on, a run works only
+path covers the dispatch's task set. From its second round on, a run works only
 on the task sets it took at the start: tasks added while it runs to a task
 set it did not take wait for the next `task_run`, even when its path covers
 that set.
@@ -1179,10 +1204,12 @@ it, with the project, run id and task-set path, and must confirm each one
 with `Runner.Delivered(project, runID, path)` once it has stored or sent it.
 Until all of a run's notifications are confirmed, its record stays, in state
 `awaiting_delivery`, with the exact notifications in `outbox`, and its lock
-stays held (so `project_rename` and `project_delete` still refuse). It is not
-a run in progress and `task_status` does not list it. After a restart,
-`Recover` with `Resume: true` hands the unconfirmed notifications, and only
-those, to the host again unchanged.
+stays held (so `project_rename` and `project_delete` still refuse), until the
+last confirmation or until the process stops. It is not a run in progress and
+`task_status` does not list it. After a restart, `Recover` with `Resume: true`
+hands the unconfirmed notifications, and only those, to the host again
+unchanged. The host must call `Runner.Delivered` for every notification it
+is handed, a repeat included: a repeat is owed a confirmation of its own.
 
 Delivery is **at least once**. A notification is recorded as owed before it
 is handed over, and as handed over (or confirmed) only after, so a stop in
@@ -1194,9 +1221,11 @@ awaiting confirmation is byte-for-byte the same.
 `Runner.Delivered` may be called on any Runner of the process that uses the
 same base directory (for example a new one built after a configuration
 change): the run is found by its record. A run whose process stopped is
-confirmed through its record on disk. Only a run held by another live
-process cannot be confirmed from here; it is handed over again after that
-process restarts.
+confirmed through its record on disk, also while a `Recover` of this process
+is looking at it. Only a run held by another live process (its own run, or
+its `Recover` looking at it) cannot be confirmed from here: the confirmation
+is dropped, and the notification is handed over again, to be confirmed
+again, after that process restarts or by its next `Recover`.
 
 #### Host API for recovery
 
@@ -1227,9 +1256,11 @@ recovery with these, all additive:
 What the host must take care of:
 
 - `Attach` must return a `Notify` for every run it does not abandon. A run
-  resumed without one finishes but tells nobody. Notifications already owed
-  (awaiting confirmation, or a give-up notice not yet handed over) are kept
-  until a later `Recover` gets a `Notify`.
+  resumed without one finishes but tells nobody. A run that already owes
+  notifications (awaiting confirmation, a give-up notice not yet handed
+  over, or the completion of a run at its limit whose tasks were all done)
+  is neither resumed nor given up without one: it is kept, unlocked, until a
+  later `Recover` gets a `Notify`.
 - `Deliver` and the sinks are called synchronously: on the run's goroutine,
   and on the goroutine calling `Recover` (give-up notices and re-sent
   notifications). The code calling `Recover` must not hold a lock that

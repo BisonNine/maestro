@@ -32,7 +32,7 @@ func AtomicWrite(filePath string, content []byte, dirMode, fileMode fs.FileMode)
 	// Write to a new temporary file of its own beside the target (so two
 	// writers of one file never share one), with exactly fileMode, then
 	// rename it into place.
-	removeStaleTemps(filePath)
+	RemoveStaleTemps(filePath)
 	f, err := os.CreateTemp(dir, filepath.Base(filePath)+".*.tmp")
 	if err != nil {
 		return fmt.Errorf("failed to create temp file: %w", err)
@@ -62,16 +62,18 @@ func AtomicWrite(filePath string, content []byte, dirMode, fileMode fs.FileMode)
 	return nil
 }
 
-// staleTempAge is how old a temporary file of AtomicWrite must be before a
-// later write of the same file removes it: a write in progress takes far
-// less, so only a file a crash left behind is that old.
+// staleTempAge is how old a temporary file of AtomicWrite must be before it
+// is removed: a write in progress takes far less, so only a file a crash
+// left behind is that old. On a network filesystem shared between machines
+// this assumes their clocks differ by less.
 const staleTempAge = 10 * time.Minute
 
-// removeStaleTemps removes the temporary files of AtomicWrite for filePath
-// (TempFilesFor) that a crash left behind. "<file>.tmp" is no writer's any
-// more, and goes whatever its age.
-func removeStaleTemps(filePath string) {
-	for _, p := range TempFilesFor(filePath) {
+// RemoveStaleTemps removes the temporary files of AtomicWrite for filePath
+// that a crash left behind: "<file>.<random>.tmp" once older than
+// staleTempAge (a younger one may be a live writer's), and "<file>.tmp",
+// which no writer uses any more, whatever its age.
+func RemoveStaleTemps(filePath string) {
+	for _, p := range tempFilesFor(filePath) {
 		if p == filePath+".tmp" {
 			_ = os.Remove(p)
 			continue
@@ -82,9 +84,9 @@ func removeStaleTemps(filePath string) {
 	}
 }
 
-// TempFilesFor returns the temporary files of AtomicWrite for filePath that
+// tempFilesFor returns the temporary files of AtomicWrite for filePath that
 // exist: "<file>.<random>.tmp", and "<file>.tmp" from earlier versions.
-func TempFilesFor(filePath string) []string {
+func tempFilesFor(filePath string) []string {
 	matches, _ := filepath.Glob(escapeGlob(filePath) + ".*.tmp")
 	if _, err := os.Stat(filePath + ".tmp"); err == nil {
 		matches = append(matches, filePath+".tmp")

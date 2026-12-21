@@ -827,11 +827,8 @@ func (r *Runner) Run(ctx context.Context, req *global.RunRequest, notify Complet
 		}
 	}()
 
-	// List task sets at path (empty means all)
-	taskSetList, err := r.tasks.ListTaskSets(req.Project, req.Path)
-	if err != nil {
-		return nil, fmt.Errorf("failed to list task sets: %w", err)
-	}
+	// The task sets at path (empty means all), listed by startRun.
+	taskSetList := start.taskSets
 
 	// Validate templates for task sets where SkipValidation=false
 	var templateErrors []string
@@ -880,7 +877,7 @@ func (r *Runner) Run(ctx context.Context, req *global.RunRequest, notify Complet
 		if err := run.commitTaskSets(callbackSets, supersedes); err != nil {
 			return nil, fmt.Errorf("failed to start run: %w", err)
 		}
-		r.supersede(req.Project, start.covered)
+		r.takeOver(run, supersedes)
 	}
 
 	// If no tasks found and nothing is owed, release lock and return
@@ -919,7 +916,7 @@ func (r *Runner) Run(ctx context.Context, req *global.RunRequest, notify Complet
 		defer r.runningProjects.Delete(req.Project)
 		// Runs first: the record is gone before the project is free again.
 		defer run.end()
-		defer r.supersedeLeft(run)
+		defer r.takeOverAtEnd(run)
 		r.executeRun(execParams)
 	}()
 

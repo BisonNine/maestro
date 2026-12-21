@@ -176,7 +176,7 @@ func TestSupersede_LeftRecordRemovedAtEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	// supersede could not take the old record's lock; the run ends.
-	tr.supersedeLeft(ar)
+	tr.takeOverAtEnd(ar)
 	ar.end()
 	wantNoRunFiles(t, tr)
 }

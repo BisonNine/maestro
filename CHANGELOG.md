@@ -47,12 +47,14 @@ starts with 0.5.16; earlier versions are not recorded here.
 - Embedding hosts: restart recovery. `Runner.Recover(RecoverOptions)`
   finds interrupted runs; with `Resume: true` it resumes them with their
   original caller (up to `MaxResumes`, default 3, then gives up and tells
-  the caller), waits out `ResumeDelay` after a run's last start, and asks
+  the caller, or, if its tasks were all done, sends its normal completion),
+  waits out `ResumeDelay` after a run's last start, and asks
   the host through `Attach` for each run's sink, context, or a reason to
   abandon it. A host must call `Recover` to get any resume; a host that
   does nothing gets no resume and no start-up marking. `Attach` must give a
   `Notify` for each run it keeps: a run resumed without one tells nobody,
-  while notifications already owed are kept for a later `Recover`. `Attach`
+  while a run that already owes notifications is neither resumed nor given
+  up without one, and is kept for a later `Recover`. `Attach`
   and the sinks are called synchronously, and `Attach` on every `Recover`
   while a run waits out its delay. `Recover` covers one base directory: a
   host with several calls it on a Runner for each.
@@ -100,16 +102,27 @@ starts with 0.5.16; earlier versions are not recorded here.
 - Stand-alone Maestro marks interrupted runs at start-up (`task_status`
   shows `state` `interrupted` with the reason `automatic resume is off;
   call task_run to continue`) and never resumes them itself. A `task_run`
-  whose path covers every task set of an interrupted run replaces it: the
-  new run reports on the old run's task sets that it had not reported on
-  yet (also when it finds no task left to run, answering `no eligible tasks
-  found; reporting on the interrupted run it replaces`), and on a set the
-  old run had reported on only if it does work in it. Then the old record
-  is removed (if it cannot be at once, when the new run ends) and the
-  project log says `Interrupted run <id> superseded by a new run`. A
-  `task_run` that is refused, for example by template validation, leaves
-  the interrupted run as it was. This also happens in a host that does not
-  call `Recover`.
+  takes over the task sets of an interrupted run that are under its path:
+  it reports on those the old run had not reported on yet (also when it
+  finds no task left to run, answering `no eligible tasks found; reporting
+  on the interrupted run it replaces`), and on a set the old run had
+  reported on only if it does work in it. The sets are taken out of the old
+  run's record, so it never reports on them again; once it owes nothing its
+  record is removed and the project log says `Interrupted run <id>
+  superseded by a new run`, otherwise `Interrupted run <id>: some of its
+  task sets were taken over by a new run; it keeps <sets>`. A `task_run`
+  that is refused, for example by template validation, leaves the
+  interrupted run as it was. This also happens in a host that does not
+  call `Recover`. A `task_run` with no path and no type takes over every
+  interrupted run of the project.
+- An interrupted `task_dispatch` belongs to whoever dispatched it: a
+  `task_run` neither runs its task nor reports on it, unless it names the
+  dispatch's path (`dispatch/<id>`, shown by `task_status`). Such a
+  `task_run` takes the dispatch over and reports to its own caller, since
+  the dispatch's caller is gone; this is how a stand-alone interrupted
+  dispatch is continued. A dispatch that stopped before its task was created
+  (its `task_dispatch` call had not returned) is removed, with its empty
+  task set, by `Recover`, and nobody is told.
 - A run's second and later rounds work only on the task sets it took at the
   start. Before, they also picked up waiting tasks of task sets created
   under its path while it ran. Tasks added while a run runs to a task set
@@ -193,9 +206,11 @@ starts with 0.5.16; earlier versions are not recorded here.
   `failed to rename temp file`, or leave one write's temporary file in
   place of the other's. Each write now uses a temporary file of its own
   (`<file>.<random>.tmp`). A temporary file left beside a file by a crash
-  is removed by the next write of that file once it is ten minutes old,
-  and `taskset_reset` with `delete_results` removes those of the results it
-  deletes.
+  is removed once it is ten minutes old, by the next write of that file or
+  by `taskset_reset` with `delete_results` for the results it deletes; a
+  younger one may be a write in progress and is left. On a network
+  filesystem shared between machines this assumes their clocks agree
+  within ten minutes.
 - **BREAKING:** `list_item_add`, `list_item_update`, and `list_item_search`
   refuse a `tags` value that is not an array of strings (`tags must be an
   array of strings`, or `tags[N] must be a string` for an element that is

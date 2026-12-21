@@ -40,9 +40,11 @@ type Attachment struct {
 	// context did when the run was started); nil means context.Background().
 	Ctx context.Context
 	// Notify receives the run's completion callbacks, synchronously. A run
-	// resumed with nil Notify finishes but tells nobody; notifications already
-	// owed (awaiting confirmation, or a give-up notice) are kept for a later
-	// Recover that gives one.
+	// resumed with nil Notify finishes but tells nobody. A run that already
+	// owes notifications (awaiting confirmation, a give-up notice, or the
+	// completion of a run at its resume limit whose work was all done) is
+	// neither resumed nor given up without one: it is kept, unlocked, for a
+	// later Recover that gives one.
 	Notify CompletionSink
 	// Abandon, when not empty, stops the run from being resumed: it stays
 	// interrupted with this as its reason, and nobody is told.
@@ -84,7 +86,8 @@ const (
 //   - Without opts.Resume, for a cancelled project, or when Attach abandons
 //     it, the run stays interrupted, with the reason, and nobody is told.
 //   - At its resume limit it is given up: its callers are told (event
-//     "interrupted") and it stays interrupted.
+//     "interrupted") and it stays interrupted. If its tasks were all done
+//     (it stopped while reporting) it sends its normal completion instead.
 //   - Inside opts.ResumeDelay it waits.
 //   - Otherwise it is resumed where it stopped: tasks still waiting run
 //     again, and the callers are told when it ends, as for any run.
@@ -245,13 +248,27 @@ func (r *Runner) prepareRecovery(ar *activeRun, project string, opts RecoverOpti
 		ar.unlockLocked()
 		return recoverDone
 	}
-	// Taken over by a run that stopped before it could remove this record.
+	// Taken over, wholly or in part, by a run that had not yet removed this
+	// record or the task sets it took from it.
 	for _, other := range runs {
-		if other.Record.ID != rec.ID && slices.Contains(other.Record.Supersedes, rec.ID) {
+		if other.Record.ID == rec.ID || !slices.Contains(other.Record.Supersedes, rec.ID) {
+			continue
+		}
+		changed, gone := giveSets(rec, other.Record.TaskSets)
+		if gone {
 			ar.unlockLocked()
 			r.removeSuperseded(project, ar.recordPath, ar.lockPath, rec.ID)
 			return recoverDone
 		}
+		if changed {
+			if err := ar.write(); err != nil {
+				r.logger.Warnf("Recover: run %s: %v", rec.ID, err)
+			}
+		}
+	}
+	if rec.State == global.RunStateAwaitingDelivery && len(rec.Outbox) == 0 {
+		ar.finishLocked() // every notification was confirmed
+		return recoverDone
 	}
 
 	if len(rec.Outbox) > 0 && (rec.State == global.RunStateAwaitingDelivery || rec.State == global.RunStateGivenUp) {
@@ -271,6 +288,20 @@ func (r *Runner) prepareRecovery(ar *activeRun, project string, opts RecoverOpti
 		r.logger.Infof("Recover: run %s of project %s stopped before starting any task; removed", rec.ID, project)
 		ar.finishLocked()
 		return recoverDone
+	}
+	if rec.Kind == global.RunKindDispatch {
+		// Stopped before its task was created: RunDispatch had not returned,
+		// so nobody knows of it. Its empty task set goes too.
+		if ts, err := r.tasks.GetTaskSet(project, rec.Path); err == nil && len(ts.Tasks) == 0 {
+			if err := r.tasks.DeleteTaskSet(project, rec.Path); err != nil {
+				r.logger.Warnf("Recover: dispatch %s of project %s: %v", rec.ID, project, err)
+				ar.unlockLocked()
+				return recoverDone
+			}
+			r.logger.Infof("Recover: dispatch %s of project %s stopped before its task was created; removed", rec.ID, project)
+			ar.finishLocked()
+			return recoverDone
+		}
 	}
 
 	if liveRunIn(runs, rec.ID) {
@@ -328,6 +359,13 @@ func (r *Runner) continueRecovery(ar *activeRun, opts RecoverOptions) {
 		ar.mu.Unlock()
 		return
 	}
+	if att.Notify == nil && len(ar.record().Outbox) > 0 {
+		// It owes notifications awaiting confirmation: kept for a Recover
+		// that can hand them over, as resendCompletions does.
+		r.logger.Infof("Recover: run %s of project %s: no sink for its completion notices yet; kept", info.ID, info.Project)
+		ar.release()
+		return
+	}
 	if info.Resumes >= opts.MaxResumes {
 		r.giveUp(ar, att, opts)
 		return
@@ -349,15 +387,49 @@ func (r *Runner) continueRecovery(ar *activeRun, opts RecoverOptions) {
 
 // giveUp ends an interrupted run that reached its resume limit: it stays on
 // disk, interrupted, and each task set it owes a callback gets one with event
-// "interrupted".
+// "interrupted". A run with nothing left to do in the task sets it owes (it
+// stopped while reporting) sends its normal completion instead, and ends.
+//
+// The decision is taken under the project's start lock: a run started while
+// the host was asked (Attach) may be doing this run's tasks, and then this
+// run is left for a later Recover.
 //
 // A run given up before it had told all its callers (no sink yet, or the
 // process stopped) is given up again by the next Recover, which tells the
 // rest.
 func (r *Runner) giveUp(ar *activeRun, att Attachment, opts RecoverOptions) {
 	rec := ar.record()
+	startLock, err := runlock.LockStart(filepath.Dir(r.runsDir(rec.Project)), r.config.DirMode(), r.config.FileMode())
+	if err != nil {
+		r.logger.Warnf("Recover: project %s: %v", rec.Project, err)
+		ar.release()
+		return
+	}
+	runs, err := r.scanRunRecords(rec.Project)
+	if err != nil || liveRunIn(runs, rec.ID) {
+		if err != nil {
+			r.logger.Warnf("Recover: project %s: %v", rec.Project, err)
+		}
+		_ = startLock.Unlock()
+		ar.release()
+		return
+	}
 	reason := rec.Reason
 	if rec.State != global.RunStateGivenUp {
+		owed := rec
+		owed.TaskSets = slices.DeleteFunc(slices.Clone(rec.TaskSets), func(p string) bool { return slices.Contains(rec.Notified, p) })
+		_, eligible, err := r.pendingTasks(owed)
+		if err == nil && len(eligible) == 0 {
+			_ = startLock.Unlock()
+			if att.Notify == nil {
+				ar.release() // its completion is kept for a Recover that can send it
+				return
+			}
+			r.logger.Infof("Recover: run %s of project %s had finished its tasks; reporting", rec.ID, rec.Project)
+			r.deliverCompletions(rec.Project, ar, rec.TaskSets, att.Notify, completionNotice{})
+			ar.end()
+			return
+		}
 		reason = fmt.Sprintf("gave up after %d interrupted resumes", rec.Resumes)
 		ar.update(func(rec *RunRecord) {
 			rec.State = global.RunStateGivenUp
@@ -374,6 +446,7 @@ func (r *Runner) giveUp(ar *activeRun, att Attachment, opts RecoverOptions) {
 		r.logToProject(rec.Project, fmt.Sprintf("%s %s not resumed: %s. %d task(s) are still waiting; call task_run to continue.",
 			kindWord(rec.Kind), shortRunID(rec.ID), reason, left))
 	}
+	_ = startLock.Unlock()
 	r.deliverCompletions(rec.Project, ar, rec.TaskSets, att.Notify, completionNotice{
 		event:   callbackEventInterrupted,
 		code:    callbackErrorInterrupted,
@@ -490,7 +563,7 @@ func (r *Runner) resume(ar *activeRun, att Attachment, opts RecoverOptions) {
 		defer r.activeRuns.Done()
 		defer r.runningProjects.Delete(rec.Project)
 		defer ar.end()
-		defer r.supersedeLeft(ar)
+		defer r.takeOverAtEnd(ar)
 		r.executeRun(params)
 	}()
 }
@@ -688,27 +761,32 @@ func (r *Runner) savedWorkerInvocations(project, taskUUID string) int {
 // settleInterrupted is startRun's part in recovery, for a new run (newRec)
 // starting in a project; the caller holds the start lock and has checked that
 // no run is running. Every interrupted run is normalised, so the new run finds
-// its tasks ready to run again. Those the new run covers are returned; the
-// new run takes them over (their task sets, then their records) only once it
-// is committed, so a run refused or stopped before that leaves them as they
-// were. A finished run whose notifications await the host's confirmation is
-// left alone.
+// its tasks ready to run again. Those the new run takes task sets from
+// (takenSets) are returned, with TaskSets narrowed to those sets; the new run
+// takes them over (the sets, then the records) only once it is committed, so
+// a run refused or stopped before that leaves them as they were. A run whose
+// notifications await the host's confirmation is normalised but not taken
+// over: those notifications are its own.
 func (r *Runner) settleInterrupted(newRec RunRecord, runs []scannedRun) []RunRecord {
 	var covered []RunRecord
 	for _, s := range runs {
-		if s.Live || len(s.Record.Outbox) > 0 {
+		if s.Live {
 			continue
 		}
 		rec := s.Record
 		recordPath := filepath.Join(r.runsDir(newRec.Project), rec.ID+global.RunRecordSuffix)
-		if rec.InterruptedAt == nil && rec.State != global.RunStateGivenUp {
+		if rec.InterruptedAt == nil && rec.State != global.RunStateGivenUp && rec.State != global.RunStateAwaitingDelivery {
 			if !r.normaliseInterrupted(newRec.Project, &rec, func() error {
 				return saveRecordFile(recordPath, &rec, r.config.FileMode())
 			}) {
 				continue
 			}
 		}
-		if coversRecord(newRec, rec) {
+		if len(rec.Outbox) > 0 {
+			continue
+		}
+		if taken := takenSets(newRec, rec); len(taken) > 0 {
+			rec.TaskSets = taken
 			covered = append(covered, rec)
 		}
 	}
@@ -731,19 +809,51 @@ func inheritedSets(covered []RunRecord) []string {
 	return sets
 }
 
-// coversRecord reports whether a new run (newRec) covers the interrupted run
-// rec: every task set rec reports on is under the new run's path, and the new
-// run is not limited to a type rec was not.
-func coversRecord(newRec, rec RunRecord) bool {
+// takenSets returns the task sets of the interrupted run or dispatch rec that
+// a new run (newRec) takes over: for a run, those under the new run's path,
+// unless the new run is limited to a type rec was not; a dispatch belongs to
+// whoever dispatched it, and is taken over only by a run naming its path.
+func takenSets(newRec, rec RunRecord) []string {
 	if newRec.Type != "" && newRec.Type != rec.Type {
-		return false
+		return nil
 	}
+	if rec.Kind == global.RunKindDispatch {
+		if newRec.Path == "" || newRec.Path != rec.Path {
+			return nil
+		}
+		return slices.Clone(rec.TaskSets)
+	}
+	var taken []string
 	for _, path := range rec.TaskSets {
-		if !strings.HasPrefix(path, newRec.Path) {
-			return false
+		if strings.HasPrefix(path, newRec.Path) {
+			taken = append(taken, path)
 		}
 	}
-	return true
+	return taken
+}
+
+// giveSets removes from the interrupted run rec the task sets another run
+// has taken over (sets, that run's TaskSets). It reports whether anything
+// changed, and whether nothing is left that rec still owes (every task set
+// left was reported on), so that its record can go.
+func giveSets(rec *RunRecord, sets []string) (changed, gone bool) {
+	left := make([]string, 0, len(rec.TaskSets))
+	for _, path := range rec.TaskSets {
+		if !slices.Contains(sets, path) {
+			left = append(left, path)
+		}
+	}
+	changed = len(left) != len(rec.TaskSets)
+	gone = true
+	for _, path := range left {
+		if !slices.Contains(rec.Notified, path) {
+			gone = false
+		}
+	}
+	if changed {
+		rec.TaskSets = left
+	}
+	return changed, gone
 }
 
 // pendingTasks returns the task sets of an interrupted run (those it reports

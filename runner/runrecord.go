@@ -23,6 +23,7 @@ import (
 	"go.bison9.com/maestro/global"
 	"go.bison9.com/maestro/internal/runlock"
 	"go.bison9.com/maestro/llm"
+	"go.bison9.com/maestro/tasks"
 )
 
 // RunRecord is the on-disk record of a run in progress, kept at
@@ -59,9 +60,10 @@ type RunRecord struct {
 	// Notified lists the task sets whose completion this run has handed to
 	// its caller, so that a resumed run does not tell it twice.
 	Notified []string `json:"notified,omitempty"`
-	// Supersedes lists the interrupted runs this run replaced: their task
-	// sets are in TaskSets, and their records are removed (by this run, or
-	// by Runner.Recover if this run stopped first).
+	// Supersedes lists the interrupted runs this run took task sets over
+	// from: those sets are in TaskSets, and are taken out of the other run's
+	// record, which is removed once it owes nothing (by this run, or by
+	// Runner.Recover if this run stopped first).
 	Supersedes []string `json:"supersedes,omitempty"`
 }
 
@@ -73,14 +75,17 @@ var heldRuns sync.Map // record path -> *activeRun
 
 // runStart is what startRun found besides the new run's record.
 type runStart struct {
-	// covered are the interrupted runs the new run replaces once it has
-	// recorded their task sets (commitTaskSets, then supersede). Until then
-	// they stay as they were, so a run that is refused or stops while
-	// starting loses nothing they owed.
+	// covered are the interrupted runs the new run takes task sets over from
+	// (TaskSets narrowed to those), once it has recorded them
+	// (commitTaskSets, then takeOver). Until then they stay as they were, so
+	// a run that is refused or stops while starting loses nothing they owed.
 	covered []RunRecord
-	// busySets are the task sets of dispatches in progress: they are not the
-	// new run's to execute.
+	// busySets are the task sets of dispatches, running or interrupted, that
+	// the new run does not take over: they are not its to execute.
 	busySets []string
+	// taskSets are the task sets under the new run's path, listed under the
+	// start lock, so that a dispatch is either in busySets or not yet listed.
+	taskSets *tasks.TaskSetListResult
 }
 
 // errRunInProgress is returned by startRun when another live run (in this or
@@ -116,9 +121,9 @@ func (r *Runner) runsDir(project string) string {
 //
 // A new run also settles the interrupted runs it finds: each is normalised
 // (normaliseInterrupted) before the run looks for eligible tasks, and those
-// it covers (coversRecord) are returned in runStart.covered, for the run to
-// take over once it is committed. ID, State and the start times are filled
-// in here.
+// it takes task sets from (takenSets) are returned in runStart.covered, for
+// the run to take over once it is committed. The task sets under the run's
+// path are listed here too. ID, State and the start times are filled in here.
 func (r *Runner) startRun(rec RunRecord) (*activeRun, runStart, error) {
 	var start runStart
 	dir := r.runsDir(rec.Project)
@@ -138,9 +143,13 @@ func (r *Runner) startRun(rec RunRecord) (*activeRun, runStart, error) {
 		}
 		start.covered = r.settleInterrupted(rec, runs)
 		for _, s := range runs {
-			if s.Live && s.Record.Kind == global.RunKindDispatch && s.Record.Path != "" {
+			if s.Record.Kind == global.RunKindDispatch && s.Record.Path != "" &&
+				!slices.ContainsFunc(start.covered, func(c RunRecord) bool { return c.ID == s.Record.ID }) {
 				start.busySets = append(start.busySets, s.Record.Path)
 			}
+		}
+		if start.taskSets, err = r.tasks.ListTaskSets(rec.Project, rec.Path); err != nil {
+			return nil, start, fmt.Errorf("failed to list task sets: %w", err)
 		}
 	}
 
@@ -202,13 +211,17 @@ func (ar *activeRun) tryUpdate(fn func(rec *RunRecord)) error {
 	return nil
 }
 
-// supersede removes the records of the interrupted runs in covered, which
-// the run has taken over (commitTaskSets). A record whose lock is taken
-// meanwhile is left: Runner.Recover removes it later, seeing it superseded.
-func (r *Runner) supersede(project string, covered []RunRecord) {
-	if len(covered) == 0 {
+// takeOver takes the task sets the run has taken over (its record's
+// TaskSets, committed by commitTaskSets) out of the records of the
+// interrupted runs ids, and removes each record that owes nothing more. A
+// record whose lock is taken meanwhile is left: Runner.Recover settles it
+// later, seeing it named in this run's Supersedes, and so does takeOverAtEnd.
+func (r *Runner) takeOver(ar *activeRun, ids []string) {
+	if len(ids) == 0 {
 		return
 	}
+	rec := ar.record()
+	project := rec.Project
 	dir := r.runsDir(project)
 	startLock, err := runlock.LockStart(filepath.Dir(dir), r.config.DirMode(), r.config.FileMode())
 	if err != nil {
@@ -216,8 +229,8 @@ func (r *Runner) supersede(project string, covered []RunRecord) {
 		return
 	}
 	defer func() { _ = startLock.Unlock() }()
-	for _, old := range covered {
-		recordPath := filepath.Join(dir, old.ID+global.RunRecordSuffix)
+	for _, id := range ids {
+		recordPath := filepath.Join(dir, id+global.RunRecordSuffix)
 		if _, err := os.Stat(recordPath); os.IsNotExist(err) {
 			continue // removed already
 		}
@@ -235,28 +248,72 @@ func (r *Runner) supersede(project string, covered []RunRecord) {
 			}
 		}
 		if err != nil || lock == nil {
-			r.logger.Warnf("Supersede: run %s of project %s left for Recover: lock not free (%v)", old.ID, project, err)
+			r.logger.Warnf("Supersede: run %s of project %s left for Recover: lock not free (%v)", id, project, err)
 			continue
 		}
-		r.removeSuperseded(project, recordPath, lockPath, old.ID)
+		r.giveSetsOnDisk(project, recordPath, lockPath, id, rec.TaskSets)
 		_ = lock.Unlock()
 	}
 }
 
-// supersedeLeft removes, as the run ends, the records of interrupted runs it
-// took over that supersede could not remove when it started: once this run's
-// record is gone nothing names them as replaced, and they must not be resumed
-// and reported again.
-func (r *Runner) supersedeLeft(ar *activeRun) {
-	rec := ar.record()
-	if len(rec.Supersedes) == 0 {
+// giveSetsOnDisk applies giveSets to the record at recordPath, whose lock the
+// caller holds: the record is removed if it owes nothing more, or saved
+// without the task sets taken over.
+func (r *Runner) giveSetsOnDisk(project, recordPath, lockPath, id string, sets []string) {
+	data, err := os.ReadFile(recordPath)
+	if err != nil {
 		return
 	}
-	left := make([]RunRecord, 0, len(rec.Supersedes))
-	for _, id := range rec.Supersedes {
-		left = append(left, RunRecord{ID: id})
+	var old RunRecord
+	if err := json.Unmarshal(data, &old); err != nil {
+		r.logger.Warnf("Supersede: run record %s: %v", filepath.Base(recordPath), err)
+		return
 	}
-	r.supersede(rec.Project, left)
+	changed, gone := giveSets(&old, sets)
+	switch {
+	case gone:
+		r.removeSuperseded(project, recordPath, lockPath, id)
+	case changed:
+		if err := saveRecordFile(recordPath, &old, r.config.FileMode()); err != nil {
+			r.logger.Warnf("Supersede: run %s: %v", id, err)
+			return
+		}
+		r.logger.Infof("Interrupted run %s of project %s: task sets taken over by a new run; it keeps %v", id, project, old.TaskSets)
+		r.logToProject(project, fmt.Sprintf("Interrupted run %s: some of its task sets were taken over by a new run; it keeps %s",
+			shortRunID(id), strings.Join(old.TaskSets, ", ")))
+	}
+}
+
+// takeOverAtEnd settles, as the run ends, the interrupted runs whose task
+// sets it took over or worked in: those it took over that takeOver could not
+// settle when it started, and those it could not take over then because a
+// Runner.Recover was looking at them (their record locked), whose tasks in
+// this run's task sets it has done since and reported on. Once this run's
+// record is gone nothing would say so, and they must not report those sets
+// again. Each is named in Supersedes first, so a stop in between leaves it
+// to Runner.Recover.
+func (r *Runner) takeOverAtEnd(ar *activeRun) {
+	rec := ar.record()
+	ids := slices.Clone(rec.Supersedes)
+	if runs, err := r.scanRunRecords(rec.Project); err == nil {
+		for _, s := range runs {
+			other := s.Record
+			if s.Live || other.ID == rec.ID || other.Kind != global.RunKindRun || len(other.Outbox) > 0 ||
+				slices.Contains(ids, other.ID) || (rec.Type != "" && rec.Type != other.Type) {
+				continue
+			}
+			if slices.ContainsFunc(other.TaskSets, func(p string) bool { return slices.Contains(rec.TaskSets, p) }) {
+				ids = append(ids, other.ID)
+			}
+		}
+	}
+	if len(ids) > len(rec.Supersedes) {
+		if err := ar.tryUpdate(func(rec *RunRecord) { rec.Supersedes = ids }); err != nil {
+			r.logger.Warnf("Run %s: %v", rec.ID, err)
+			return
+		}
+	}
+	r.takeOver(ar, ids)
 }
 
 // removeSuperseded removes the record and lock file of an interrupted run
@@ -399,7 +456,7 @@ func (ar *activeRun) end() {
 	}
 	ar.ended = true
 	if len(ar.rec.Outbox) > 0 {
-		if ar.rec.State == global.RunStateRunning {
+		if ar.rec.State != global.RunStateGivenUp {
 			ar.rec.State = global.RunStateAwaitingDelivery
 		}
 		if err := ar.write(); err != nil {
@@ -477,7 +534,7 @@ func (ar *activeRun) confirm(path string) bool {
 	if len(ar.rec.Outbox) == 0 {
 		ar.rec.Outbox = nil
 	}
-	if ar.ended && len(ar.rec.Outbox) == 0 {
+	if (ar.ended || ar.rec.State == global.RunStateAwaitingDelivery) && len(ar.rec.Outbox) == 0 {
 		ar.closeLocked()
 		return true
 	}
@@ -492,7 +549,10 @@ func (ar *activeRun) confirm(path string) bool {
 // run_id and path of the notification's payload). Only runs started with
 // ConfirmDelivery wait for it; once every notification of such a run is
 // confirmed its record is removed. A notification not confirmed before a
-// restart is handed over again by Runner.Recover.
+// restart is handed over again by Runner.Recover, and needs a confirmation
+// of its own: call Delivered for every notification handed over, a repeat
+// included. Until then the run keeps its record and lock, and the project
+// cannot be renamed or deleted.
 //
 // Any Runner on the same base directory may be told: the run is found by its
 // record, whichever Runner of this process holds it, or on disk if its
@@ -505,13 +565,31 @@ func (r *Runner) Delivered(project, runID, path string) {
 		return
 	}
 	recordPath := filepath.Join(r.runsDir(project), runID+global.RunRecordSuffix)
-	if v, ok := heldRuns.Load(recordPath); ok {
-		if !v.(*activeRun).confirm(path) {
-			r.logger.Debugf("Delivered: run %s has no notification awaiting confirmation for task set %s", runID, path)
-		}
+	if r.confirmHeld(recordPath, runID, path) {
 		return
 	}
 	r.confirmOnDisk(project, recordPath, path)
+}
+
+// confirmHeld confirms through the record's activeRun when this process holds
+// it. It returns false when none does (any more): the record is then on disk.
+func (r *Runner) confirmHeld(recordPath, runID, path string) bool {
+	v, ok := heldRuns.Load(recordPath)
+	if !ok {
+		return false
+	}
+	ar := v.(*activeRun)
+	if ar.confirm(path) {
+		return true
+	}
+	ar.mu.Lock()
+	released := ar.finished
+	ar.mu.Unlock()
+	if released {
+		return false
+	}
+	r.logger.Debugf("Delivered: run %s has no notification awaiting confirmation for task set %s", runID, path)
+	return true
 }
 
 // confirmOnDisk confirms the notification for task set path of a run whose
@@ -528,6 +606,10 @@ func (r *Runner) confirmOnDisk(project, recordPath, path string) {
 		return
 	}
 	defer func() { _ = startLock.Unlock() }()
+	// A Recover of this process may have claimed it since the caller looked.
+	if r.confirmHeld(recordPath, filepath.Base(recordPath), path) {
+		return
+	}
 	ar := r.claimRecord(recordPath)
 	if ar == nil {
 		r.logger.Debugf("Delivered: run record %s is held by a live process", filepath.Base(recordPath))

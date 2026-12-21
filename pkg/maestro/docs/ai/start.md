@@ -229,6 +229,7 @@ Maestro provides tools for managing and testing LLMs:
 
 **Interrupted runs**: If the process running a `task_run` or `task_dispatch` stops (a restart, a crash), the run is *interrupted*. This is not a task failure, and you are not notified about it on its own. `task_status` lists such runs under `runs`, with `state` (`interrupted`, or `resume_pending` while it waits to be resumed), `resumes`, and a `reason`. The model call that was cut off does not count against `max_worker` or `max_qa`.
 - Stand-alone Maestro never resumes a run by itself (`reason`: `automatic resume is off; call task_run to continue`). Call `task_run` with the same project and path: it continues the unfinished tasks and replaces the interrupted run. Do not reset the task set; finished tasks keep their results.
+- An interrupted dispatch (`kind` `dispatch`) is continued only by a `task_run` with exactly its `path` (`dispatch/<id>`); a `task_run` with any other path leaves it alone. Its completion notification then answers that `task_run`.
 - When Maestro is embedded in a host that resumes runs, the run continues on its own and you get its normal completion notification, which says `Resumed N time(s) after an interruption.` If it is interrupted too often, you get one notification with event `interrupted` (`error_code` `run_interrupted`) saying why; the unfinished tasks are still waiting, so call `task_run` with the project and path it names to continue.
 
 ```

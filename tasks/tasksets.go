@@ -995,12 +995,9 @@ func (s *Service) ResetTaskSet(project, path, mode string, deleteResults bool) (
 				if err := os.Remove(errorFile); err != nil && !os.IsNotExist(err) {
 					s.logger.Warnf("Failed to delete error file %s: %v", errorFile, err)
 				}
-				// And temporary files a crash left beside the result
-				for _, tmp := range global.TempFilesFor(resultFile) {
-					if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
-						s.logger.Warnf("Failed to delete temporary file %s: %v", tmp, err)
-					}
-				}
+				// And temporary files a crash left beside the result (not
+				// one a live writer may still be writing)
+				global.RemoveStaleTemps(resultFile)
 			}
 		}
 
