@@ -296,8 +296,9 @@ run_test_expect_fail() {
                 echo "    ${GREEN}PASS${NC}: Got expected error: $expected_error"
                 PASS_COUNT=$((PASS_COUNT + 1))
             else
-                echo "    ${YELLOW}WARN${NC}: Failed but with different error"
-                PASS_COUNT=$((PASS_COUNT + 1))
+                echo "    ${RED}FAIL${NC}: Failed but with a different error (expected: $expected_error)"
+                echo "    Output: $result"
+                FAIL_COUNT=$((FAIL_COUNT + 1))
             fi
         else
             echo "    ${GREEN}PASS${NC}: Correctly failed"
@@ -708,7 +709,7 @@ run_test "2.2.5b.3 Verify single replacement" \
 run_test_expect_fail "2.2.5b.4 Edit fails when old_string appears multiple times without replace_all" \
     "file_edit" \
     "{\"source\":\"playbook\",\"playbook\":\"$TEST_PLAYBOOK\",\"path\":\"edit-test.md\",\"old_string\":\"Hello World\",\"new_string\":\"Goodbye\"}" \
-    "multiple"
+    "appears 2 times"
 
 run_test "2.2.5b.5 Edit with replace_all=true" \
     "file_edit" \
@@ -1133,7 +1134,7 @@ run_test "4.4b.3 Verify single replacement" \
 run_test_expect_fail "4.4b.4 Edit fails when old_string appears multiple times without replace_all" \
     "file_edit" \
     "{\"source\":\"project\",\"project\":\"$TEST_PROJECT\",\"path\":\"edit-test.md\",\"old_string\":\"Hello World\",\"new_string\":\"Goodbye\"}" \
-    "multiple"
+    "appears 2 times"
 
 run_test "4.4b.5 Edit with replace_all=true" \
     "file_edit" \
@@ -1300,7 +1301,7 @@ run_test "4.9.10 Extract with overwrite=false skips existing files" \
 run_test_expect_fail "4.9.11 Extract non-zip file fails" \
     "file_extract" \
     "{\"project\":\"$TEST_PROJECT\",\"path\":\"imported/import-test/test-doc.md\"}" \
-    "not a zip"
+    "must be a .zip file"
 
 run_test_expect_fail "4.9.12 Extract non-existent file fails" \
     "file_extract" \

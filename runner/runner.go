@@ -869,15 +869,6 @@ func (r *Runner) Run(ctx context.Context, req *global.RunRequest, notify Complet
 		TasksFound: len(eligibleTasks),
 	}
 
-	// If no tasks found and nothing is owed, release lock and return
-	if len(callbackSets) == 0 {
-		result.Message = "no eligible tasks found"
-		return result, nil
-	}
-	if len(eligibleTasks) == 0 {
-		result.Message = "no eligible tasks found; reporting on the interrupted run it replaces"
-	}
-
 	// Take over the interrupted runs it covers: their task sets first, then
 	// their records, so that nothing they owed is lost if this process stops
 	// in between.
@@ -885,10 +876,23 @@ func (r *Runner) Run(ctx context.Context, req *global.RunRequest, notify Complet
 	for _, rec := range start.covered {
 		supersedes = append(supersedes, rec.ID)
 	}
-	if err := run.commitTaskSets(callbackSets, supersedes); err != nil {
-		return nil, fmt.Errorf("failed to start run: %w", err)
+	if len(callbackSets) > 0 || len(supersedes) > 0 {
+		if err := run.commitTaskSets(callbackSets, supersedes); err != nil {
+			return nil, fmt.Errorf("failed to start run: %w", err)
+		}
+		r.supersede(req.Project, start.covered)
 	}
-	r.supersede(req.Project, start.covered)
+
+	// If no tasks found and nothing is owed, release lock and return
+	if len(callbackSets) == 0 {
+		result.Message = "no eligible tasks found"
+		return result, nil
+	}
+	if len(eligibleTasks) == 0 {
+		result.Message = "no eligible tasks found; reporting on the interrupted run it replaces"
+	} else {
+		result.Message = fmt.Sprintf("%d tasks queued for execution", len(eligibleTasks))
+	}
 
 	// Prepare execution parameters. The run outlives the tool call, so detach
 	// from the caller's cancellation (e.g. the stdio connection closing after the
@@ -907,7 +911,6 @@ func (r *Runner) Run(ctx context.Context, req *global.RunRequest, notify Complet
 	// Async execution - return immediately. The goroutine keeps updating result
 	// (TasksExecuted and friends), so the caller gets a snapshot taken before it
 	// starts rather than a pointer it would read while the run writes to it.
-	result.Message = fmt.Sprintf("%d tasks queued for execution", len(eligibleTasks))
 	snapshot := *result
 	r.activeRuns.Add(1)
 	launched = true
@@ -916,6 +919,7 @@ func (r *Runner) Run(ctx context.Context, req *global.RunRequest, notify Complet
 		defer r.runningProjects.Delete(req.Project)
 		// Runs first: the record is gone before the project is free again.
 		defer run.end()
+		defer r.supersedeLeft(run)
 		r.executeRun(execParams)
 	}()
 
@@ -933,11 +937,11 @@ type runExecutionParams struct {
 	callbackSets  []string       // task sets owed a completion callback
 }
 
-// collectEligible returns the tasks of taskSetList that a run executes
-// (waiting or retry, of taskType if set) and the task sets they are in.
 // revisionSaved reports whether the result history shows work saved after
-// QA's last response: the revision QA asked for has been saved.
-func revisionSaved(history []global.Message) bool {
+// the response of the task's last QA call (qaInvocations): the revision that
+// call asked for has been saved. A file whose last QA response is an earlier
+// call's has not caught up with the task, and proves nothing.
+func revisionSaved(history []global.Message, qaInvocations int) bool {
 	lastQA, lastWork := -1, -1
 	for i, m := range history {
 		if m.Type != "response" {
@@ -950,7 +954,7 @@ func revisionSaved(history []global.Message) bool {
 			lastWork = i
 		}
 	}
-	return lastQA >= 0 && lastWork > lastQA
+	return lastQA >= 0 && history[lastQA].Invocation == qaInvocations && lastWork > lastQA
 }
 
 // withoutTaskSets returns list without the task sets at the paths in skip.
@@ -968,6 +972,8 @@ func withoutTaskSets(list *tasks.TaskSetListResult, skip []string) *tasks.TaskSe
 	return out
 }
 
+// collectEligible returns the tasks of taskSetList that a run executes
+// (waiting or retry, of taskType if set) and the task sets they are in.
 func collectEligible(taskSetList *tasks.TaskSetListResult, taskType string) ([]*global.Task, []string) {
 	var eligible []*global.Task
 	var sets []string
@@ -1568,7 +1574,7 @@ func (r *Runner) executeTask(ctx context.Context, project, path string, task *gl
 			// task's status was not (the process stopped in between), QA
 			// reviews it now; otherwise revise now, then QA goes on as usual.
 			if task.QA.Enabled && task.QA.Status == global.ExecutionStatusDone && task.QA.Verdict == global.QAVerdictFail &&
-				revisionSaved(existingResult.History) {
+				revisionSaved(existingResult.History, task.QA.Invocations) {
 				r.logger.Infof("Task %d: revision already saved, starting QA on it", task.ID)
 				r.logToProject(project, fmt.Sprintf("Task %d: Revision already saved, checking it with QA", task.ID))
 				if _, err := r.tasks.UpdateTask(project, task.UUID, map[string]interface{}{
@@ -3005,15 +3011,11 @@ func (r *Runner) executeQA(ctx context.Context, project, path string, task *glob
 		},
 	}
 
-	updatedTask, err := r.tasks.UpdateTask(project, task.UUID, qaUpdates)
-	if err != nil {
-		return fmt.Errorf("failed to save QA results: %w", err)
-	}
-
-	// Update local task reference
-	task.QA = updatedTask.QA
-
-	// Update result file with QA data
+	// Update result file with QA data first: the revision a verdict "fail"
+	// asks for reads its feedback from the file, so the task's status may
+	// only say QA is done once the file has the verdict. A stop in between
+	// leaves QA processing with its result saved, which Runner.Recover
+	// completes from the file (refundInterrupted).
 	resultsDir := r.tasks.GetResultsDir(project)
 	resultFilename := task.UUID + ".json"
 	resultPath := filepath.Join(resultsDir, resultFilename)
@@ -3047,7 +3049,7 @@ func (r *Runner) executeQA(ctx context.Context, project, path string, task *glob
 			updatedData, err := json.MarshalIndent(taskResult, "", "  ")
 			if err == nil {
 				if writeErr := global.AtomicWrite(resultPath, updatedData, r.config.DirMode(), r.config.FileMode()); writeErr != nil {
-					r.logger.Warnf("Task %d: Failed to save QA result to file: %v", task.ID, writeErr)
+					return fmt.Errorf("failed to save QA result to file: %w", writeErr)
 				} else {
 					r.logger.Infof("Task %d: QA results written to %s (%d bytes)", task.ID, resultFilename, len(updatedData))
 					r.logToProject(project, fmt.Sprintf("Task %d: QA results written to %s", task.ID, resultFilename))
@@ -3057,6 +3059,14 @@ func (r *Runner) executeQA(ctx context.Context, project, path string, task *glob
 			}
 		}
 	}
+
+	updatedTask, err := r.tasks.UpdateTask(project, task.UUID, qaUpdates)
+	if err != nil {
+		return fmt.Errorf("failed to save QA results: %w", err)
+	}
+
+	// Update local task reference
+	task.QA = updatedTask.QA
 
 	return nil
 }
@@ -3625,6 +3635,7 @@ func (r *Runner) deliverCompletions(project string, ar *activeRun, sets []string
 	for _, path := range sets {
 		if payload, ok := outbox[path]; ok {
 			notify(payload)
+			ar.markNotified(path)
 			r.logger.Infof("Callback: handed over again the completion for taskset %s (run %s)", path, runID)
 			continue
 		}
@@ -3767,12 +3778,6 @@ func (r *Runner) RunDispatch(ctx context.Context, req *DispatchRequest, notify C
 		title = "Dispatched task"
 	}
 
-	// Create taskset with SkipValidation=true
-	_, err := r.tasks.CreateTaskSet(req.Project, path, title, "", nil, false, global.Limits{}, true, req.CallbackURL)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create dispatch taskset: %w", err)
-	}
-
 	// The host's billing code is captured now, on the request's context: the
 	// task runs on a detached context, by when it may have changed.
 	billing := req.Billing
@@ -3780,6 +3785,31 @@ func (r *Runner) RunDispatch(ctx context.Context, req *DispatchRequest, notify C
 	if billing == "" {
 		hostBilling = r.hostBillingFor(ctx)
 		billing = hostBilling
+	}
+
+	// Record the dispatch before its task set exists, so a task_run starting
+	// meanwhile sees it as in progress and leaves its task alone. Unlike a
+	// run it is not checked against other live runs: dispatches run
+	// concurrently with runs and with each other. A record whose task set
+	// never came to exist is removed by Runner.Recover.
+	run, _, err := r.startRun(RunRecord{
+		Kind:            global.RunKindDispatch,
+		Project:         req.Project,
+		Path:            path,
+		Billing:         req.Billing,
+		HostBilling:     hostBilling,
+		TaskSets:        []string{path},
+		Target:          req.Target,
+		ConfirmDelivery: req.ConfirmDelivery,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to start dispatch: %w", err)
+	}
+
+	// Create taskset with SkipValidation=true
+	if _, err := r.tasks.CreateTaskSet(req.Project, path, title, "", nil, false, global.Limits{}, true, req.CallbackURL); err != nil {
+		run.finish()
+		return nil, fmt.Errorf("failed to create dispatch taskset: %w", err)
 	}
 
 	// Create the single task
@@ -3798,6 +3828,7 @@ func (r *Runner) RunDispatch(ctx context.Context, req *DispatchRequest, notify C
 	if err != nil {
 		// Clean up taskset on task creation failure
 		_ = r.tasks.DeleteTaskSet(req.Project, path)
+		run.finish()
 		return nil, fmt.Errorf("failed to create dispatch task: %w", err)
 	}
 
@@ -3809,23 +3840,6 @@ func (r *Runner) RunDispatch(ctx context.Context, req *DispatchRequest, notify C
 		Status:               "running",
 		RetrievalInstruction: fmt.Sprintf(`To retrieve the task result, call: task_result_get with project="%s" and uuid="%s"`, req.Project, task.UUID),
 		Message:              "Task dispatched and running asynchronously",
-	}
-
-	// Record the dispatch. Unlike a run it is not checked against other live
-	// runs: dispatches run concurrently with runs and with each other.
-	run, _, err := r.startRun(RunRecord{
-		Kind:            global.RunKindDispatch,
-		Project:         req.Project,
-		Path:            path,
-		Billing:         req.Billing,
-		HostBilling:     hostBilling,
-		TaskSets:        []string{path},
-		Target:          req.Target,
-		ConfirmDelivery: req.ConfirmDelivery,
-	})
-	if err != nil {
-		_ = r.tasks.DeleteTaskSet(req.Project, path)
-		return nil, fmt.Errorf("failed to start dispatch: %w", err)
 	}
 
 	// Execute asynchronously - does NOT use runningProjects lock so dispatches

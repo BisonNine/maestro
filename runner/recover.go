@@ -261,10 +261,7 @@ func (r *Runner) prepareRecovery(ar *activeRun, project string, opts RecoverOpti
 		}
 		return recoverResend
 	}
-	if rec.State == global.RunStateGivenUp {
-		if opts.Resume && !notifiedAll(rec) {
-			return recoverGiveUp // stopped before telling all its callers
-		}
+	if rec.State == global.RunStateGivenUp && (!opts.Resume || notifiedAll(rec)) {
 		ar.unlockLocked() // its callers were told; it stays until a task_run covers it
 		return recoverDone
 	}
@@ -279,6 +276,11 @@ func (r *Runner) prepareRecovery(ar *activeRun, project string, opts RecoverOpti
 	if liveRunIn(runs, rec.ID) {
 		ar.unlockLocked() // settled once the running run has ended
 		return recoverDone
+	}
+	if rec.State == global.RunStateGivenUp {
+		// Stopped before telling all its callers. Not while a run is running:
+		// that run may be taking it over.
+		return recoverGiveUp
 	}
 	if !r.anyTaskSetExists(project, rec.TaskSets) {
 		r.logger.Infof("Recover: run %s of project %s removed: its task sets no longer exist", rec.ID, project)
@@ -386,17 +388,9 @@ func (r *Runner) giveUp(ar *activeRun, att Attachment, opts RecoverOptions) {
 func (r *Runner) resume(ar *activeRun, att Attachment, opts RecoverOptions) {
 	rec := ar.record()
 	isRun := rec.Kind == global.RunKindRun
-	// A run marks its project running in this runner before it looks on
-	// disk, as Runner.Run does; if a Run of this runner got there first, the
-	// resume waits for the next Recover.
-	if isRun {
-		if _, running := r.runningProjects.LoadOrStore(rec.Project, true); running {
-			ar.release()
-			return
-		}
-	}
+	marked := false // the project is marked running in this runner
 	abort := func() {
-		if isRun {
+		if marked {
 			r.runningProjects.Delete(rec.Project)
 		}
 		ar.release()
@@ -422,6 +416,18 @@ func (r *Runner) resume(ar *activeRun, att Attachment, opts RecoverOptions) {
 		_ = startLock.Unlock()
 		abort()
 		return
+	}
+	// Mark the project running in this runner once the checks have passed,
+	// still under the start lock. A Run of this runner that marked it first
+	// is starting (it waits for the start lock): the resume waits for the
+	// next Recover.
+	if isRun {
+		if _, running := r.runningProjects.LoadOrStore(rec.Project, true); running {
+			_ = startLock.Unlock()
+			ar.release()
+			return
+		}
+		marked = true
 	}
 	// The resume is counted on disk before anything runs: a run whose resumes
 	// cannot be counted could be resumed for ever.
@@ -484,6 +490,7 @@ func (r *Runner) resume(ar *activeRun, att Attachment, opts RecoverOptions) {
 		defer r.activeRuns.Done()
 		defer r.runningProjects.Delete(rec.Project)
 		defer ar.end()
+		defer r.supersedeLeft(ar)
 		r.executeRun(params)
 	}()
 }
@@ -564,8 +571,9 @@ func (r *Runner) normaliseInterrupted(project string, rec *RunRecord, save func(
 		if err != nil {
 			continue
 		}
+		limits := (&taskSetLimits{r: r}).resolve(ts.Limits)
 		for i := range ts.Tasks {
-			r.refundInterrupted(project, &ts.Tasks[i], rec.InFlight[ts.Tasks[i].UUID])
+			r.refundInterrupted(project, &ts.Tasks[i], rec.InFlight[ts.Tasks[i].UUID], limits)
 		}
 	}
 
@@ -578,8 +586,14 @@ func (r *Runner) normaliseInterrupted(project string, rec *RunRecord, save func(
 
 // refundInterrupted gives back the interrupted model call of one task, if it
 // has one (see normaliseInterrupted). inFlight is the stage the run record had
-// it in flight at, if any.
-func (r *Runner) refundInterrupted(project string, task *global.Task, inFlight string) {
+// it in flight at, if any; limits are its task set's.
+func (r *Runner) refundInterrupted(project string, task *global.Task, inFlight string, limits global.Limits) {
+	if task.QA.Enabled && task.QA.Status == global.ExecutionStatusProcessing {
+		if saved := r.savedQA(project, task.UUID); saved != nil && saved.Invocations == task.QA.Invocations {
+			r.completeSavedQA(project, task, saved, limits)
+			return
+		}
+	}
 	var stage string
 	var updates map[string]interface{}
 	switch {
@@ -615,6 +629,46 @@ func (r *Runner) refundInterrupted(project string, task *global.Task, inFlight s
 		return
 	}
 	r.logToProject(project, fmt.Sprintf("Task %d: interrupted during %s; the attempt is not counted", task.ID, stage))
+}
+
+// savedQA returns the QA result saved in the task's result file, or nil.
+func (r *Runner) savedQA(project, taskUUID string) *global.QAResult {
+	data, err := os.ReadFile(filepath.Join(r.tasks.GetResultsDir(project), taskUUID+".json"))
+	if err != nil {
+		return nil
+	}
+	var res global.TaskResult
+	if err := json.Unmarshal(data, &res); err != nil || res.QA == nil || res.QA.Status != global.ExecutionStatusDone {
+		return nil
+	}
+	return res.QA
+}
+
+// completeSavedQA records on the task the QA call whose result was saved in
+// the result file before the process stopped (executeQA saves the file
+// first): the call counts, and its verdict stands, as executeQA would have
+// recorded it.
+func (r *Runner) completeSavedQA(project string, task *global.Task, saved *global.QAResult, limits global.Limits) {
+	// As executeQA, then reviseAfterQAFail at the QA limit, record it.
+	workStatus, qaStatus := global.ExecutionStatusDone, global.ExecutionStatusDone
+	if saved.Verdict == global.QAVerdictFail {
+		if task.QA.Invocations < limits.MaxQA {
+			workStatus = global.ExecutionStatusWaiting // a revision is due
+		} else {
+			workStatus, qaStatus = global.ExecutionStatusFailed, global.ExecutionStatusFailed
+		}
+	}
+	if _, err := r.tasks.UpdateTask(project, task.UUID, map[string]interface{}{
+		"work": map[string]interface{}{"status": workStatus},
+		"qa": map[string]interface{}{
+			"status":  qaStatus,
+			"verdict": saved.Verdict,
+		},
+	}); err != nil {
+		r.logger.Warnf("Recover: task %d: %v", task.ID, err)
+		return
+	}
+	r.logToProject(project, fmt.Sprintf("Task %d: QA verdict '%s' was saved before the interruption; it stands", task.ID, saved.Verdict))
 }
 
 // savedWorkerInvocations returns the work invocation whose result is saved in
@@ -661,13 +715,15 @@ func (r *Runner) settleInterrupted(newRec RunRecord, runs []scannedRun) []RunRec
 	return covered
 }
 
-// inheritedSets returns the task sets the interrupted runs in covered owed a
-// completion, for the run replacing them to report on.
+// inheritedSets returns the task sets the interrupted runs in covered still
+// owed a completion, for the run replacing them to report on. A set such a
+// run had already reported on is not owed (the new run reports on it only if
+// it does work in it).
 func inheritedSets(covered []RunRecord) []string {
 	var sets []string
 	for _, rec := range covered {
 		for _, path := range rec.TaskSets {
-			if !slices.Contains(sets, path) {
+			if !slices.Contains(rec.Notified, path) && !slices.Contains(sets, path) {
 				sets = append(sets, path)
 			}
 		}

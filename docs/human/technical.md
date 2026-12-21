@@ -1101,9 +1101,12 @@ When an interrupted run is first noticed, Maestro gives back the model call
 that was cut off, so it does not count against `max_worker` or `max_qa`:
 
 - a worker call in flight whose result was not saved: work invocations - 1;
-- a QA call in flight (QA status still `processing`): QA invocations - 1, QA
-  status `waiting`, and work status `waiting` if a revision had saved it as
-  done;
+- a QA call in flight (QA status still `processing`) whose result was not
+  saved: QA invocations - 1, QA status `waiting`, and work status `waiting`
+  if a revision had saved it as done. A QA result is saved in the task's
+  result file before its status: when the file has it, the call counts and
+  its verdict stands (`Task <n>: QA verdict '<verdict>' was saved before the
+  interruption; it stands`), and a verdict `fail` gets its revision;
 - a revision in flight after a QA verdict `fail` (work `waiting`, no saved
   result for the latest invocation): work invocations - 1. The QA verdict
   that asked for the revision was saved, so it is kept.
@@ -1136,12 +1139,15 @@ were all deleted is removed.
 
 A `task_run` whose path covers every task set of an interrupted run (same
 type, path a prefix of each) **supersedes** it: the cut-off call is given
-back, the new run takes over the old run's task sets and reports on them
-(also when it finds no task left to run), and then the old record is
-removed and the log says `Interrupted run <id> superseded by a new run`. The
-new run records the old run's task sets and id before the old record goes,
-so if its process stops in between, `Recover` removes the old record and
-resumes the new run. A `task_run` that is refused (for example by template
+back, the new run takes over the task sets the old run had not reported on
+yet and reports on them (also when it finds no task left to run), and then
+the old record is removed and the log says `Interrupted run <id> superseded
+by a new run`. A task set the old run had already reported on is reported
+on again only if the new run does work in it. The new run records the old
+run's task sets and id before the old record goes, so if its process stops
+in between, `Recover` removes the old record and resumes the new run. An
+old record that cannot be removed at once (another process is looking at
+it) is removed when the new run ends. A `task_run` that is refused (for example by template
 validation) or that does not cover the interrupted run leaves it as it was.
 
 Every run that does work tells whoever started it when it ends, once per
@@ -1152,7 +1158,9 @@ resumed run does not repeat a task set it reported on before the restart.
 A `task_run` does not run the task of a dispatch in progress, even when its
 path covers the dispatch's task set; an interrupted dispatch is continued by
 a covering `task_run` as above. From its second round on, a run works only
-on the task sets it took at the start.
+on the task sets it took at the start: tasks added while it runs to a task
+set it did not take wait for the next `task_run`, even when its path covers
+that set.
 
 `task_status` lists the project's runs that are not plain completed runs
 under `runs`, each with `id`, `kind`, `path`, `state` (`running`,

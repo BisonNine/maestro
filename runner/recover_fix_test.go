@@ -159,8 +159,8 @@ func TestSupersede_NoEligibleTasks(t *testing.T) {
 	writeDeadRecord(t, tr, RunRecord{ID: "dead0105-run", TaskSets: []string{"main"}})
 
 	res, got := runWithSink(t, tr)
-	if res.TasksFound != 0 {
-		t.Errorf("found %d task(s), want 0", res.TasksFound)
+	if res.TasksFound != 0 || res.Message != "no eligible tasks found; reporting on the interrupted run it replaces" {
+		t.Errorf("result: found %d, message %q", res.TasksFound, res.Message)
 	}
 	wantOneCallback(t, got, "main", callbackEventCompleted)
 	wantNoRunFiles(t, tr)

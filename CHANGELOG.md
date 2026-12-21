@@ -101,22 +101,29 @@ starts with 0.5.16; earlier versions are not recorded here.
   shows `state` `interrupted` with the reason `automatic resume is off;
   call task_run to continue`) and never resumes them itself. A `task_run`
   whose path covers every task set of an interrupted run replaces it: the
-  new run reports on the old run's task sets (also when it finds no task
-  left to run, answering `no eligible tasks found; reporting on the
-  interrupted run it replaces`), then the old record is removed and the
+  new run reports on the old run's task sets that it had not reported on
+  yet (also when it finds no task left to run, answering `no eligible tasks
+  found; reporting on the interrupted run it replaces`), and on a set the
+  old run had reported on only if it does work in it. Then the old record
+  is removed (if it cannot be at once, when the new run ends) and the
   project log says `Interrupted run <id> superseded by a new run`. A
   `task_run` that is refused, for example by template validation, leaves
   the interrupted run as it was. This also happens in a host that does not
   call `Recover`.
 - A run's second and later rounds work only on the task sets it took at the
   start. Before, they also picked up waiting tasks of task sets created
-  under its path while it ran.
+  under its path while it ran. Tasks added while a run runs to a task set
+  it did not take wait for the next `task_run`.
 - A model call cut off by a restart no longer counts against `max_worker`
   or `max_qa`: when an interrupted run is first noticed (by `Recover` or by
   a superseding `task_run`), the worker, QA, or revision call that was out
   and whose result was not saved is given back, and the project log says
   `Task <n>: interrupted during <its worker call | QA | a revision>; the
-  attempt is not counted`. A saved result is never given back.
+  attempt is not counted`. A saved result is never given back: a QA result
+  is now saved in the task's result file before the task's QA status, and
+  a QA call whose result reached the file counts, with its verdict
+  (`Task <n>: QA verdict '<verdict>' was saved before the interruption; it
+  stands`).
 - A run whose pre-flight check fails now sends its completion notification,
   with event `failed`, `error_code` `preflight_failed`, and the reason.
   Before, the caller was never told.
@@ -181,6 +188,14 @@ starts with 0.5.16; earlier versions are not recorded here.
 - After `taskset_reset` with `delete_results`, a re-run in the same session
   carried the earlier execution's history into the new result file. A task
   starting a new execution now starts a new history.
+- Two writes of the same file at the same time (for example a task's result
+  file, written by a run and by `supervisor_update`) could fail with
+  `failed to rename temp file`, or leave one write's temporary file in
+  place of the other's. Each write now uses a temporary file of its own
+  (`<file>.<random>.tmp`). A temporary file left beside a file by a crash
+  is removed by the next write of that file once it is ten minutes old,
+  and `taskset_reset` with `delete_results` removes those of the results it
+  deletes.
 - **BREAKING:** `list_item_add`, `list_item_update`, and `list_item_search`
   refuse a `tags` value that is not an array of strings (`tags must be an
   array of strings`, or `tags[N] must be a string` for an element that is

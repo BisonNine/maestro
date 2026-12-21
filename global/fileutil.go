@@ -10,7 +10,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
+	"time"
 	"unicode/utf8"
 )
 
@@ -27,13 +29,26 @@ func AtomicWrite(filePath string, content []byte, dirMode, fileMode fs.FileMode)
 		return fmt.Errorf("failed to create directory: %w", err)
 	}
 
-	// Write to a fresh temporary file, created with exactly fileMode before it
-	// is renamed into place (a stale one would keep its own mode).
-	tempPath := filePath + ".tmp"
-	if err := os.Remove(tempPath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("failed to remove stale temp file: %w", err)
+	// Write to a new temporary file of its own beside the target (so two
+	// writers of one file never share one), with exactly fileMode, then
+	// rename it into place.
+	removeStaleTemps(filePath)
+	f, err := os.CreateTemp(dir, filepath.Base(filePath)+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("failed to create temp file: %w", err)
 	}
-	if err := WriteFileExact(tempPath, content, fileMode); err != nil {
+	tempPath := f.Name()
+	if err := f.Chmod(fileMode.Perm()); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tempPath)
+		return fmt.Errorf("failed to write temp file: %w", err)
+	}
+	if _, err := f.Write(content); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tempPath)
+		return fmt.Errorf("failed to write temp file: %w", err)
+	}
+	if err := f.Close(); err != nil {
 		_ = os.Remove(tempPath)
 		return fmt.Errorf("failed to write temp file: %w", err)
 	}
@@ -45,6 +60,49 @@ func AtomicWrite(filePath string, content []byte, dirMode, fileMode fs.FileMode)
 	}
 
 	return nil
+}
+
+// staleTempAge is how old a temporary file of AtomicWrite must be before a
+// later write of the same file removes it: a write in progress takes far
+// less, so only a file a crash left behind is that old.
+const staleTempAge = 10 * time.Minute
+
+// removeStaleTemps removes the temporary files of AtomicWrite for filePath
+// (TempFilesFor) that a crash left behind. "<file>.tmp" is no writer's any
+// more, and goes whatever its age.
+func removeStaleTemps(filePath string) {
+	for _, p := range TempFilesFor(filePath) {
+		if p == filePath+".tmp" {
+			_ = os.Remove(p)
+			continue
+		}
+		if info, err := os.Stat(p); err == nil && time.Since(info.ModTime()) > staleTempAge {
+			_ = os.Remove(p)
+		}
+	}
+}
+
+// TempFilesFor returns the temporary files of AtomicWrite for filePath that
+// exist: "<file>.<random>.tmp", and "<file>.tmp" from earlier versions.
+func TempFilesFor(filePath string) []string {
+	matches, _ := filepath.Glob(escapeGlob(filePath) + ".*.tmp")
+	if _, err := os.Stat(filePath + ".tmp"); err == nil {
+		matches = append(matches, filePath+".tmp")
+	}
+	return matches
+}
+
+// escapeGlob escapes the characters filepath.Match treats specially.
+func escapeGlob(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch r {
+		case '*', '?', '[', '\\':
+			b.WriteRune('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // MkdirAllExact creates path and any missing parents like os.MkdirAll, giving

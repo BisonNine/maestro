@@ -218,6 +218,9 @@ func (r *Runner) supersede(project string, covered []RunRecord) {
 	defer func() { _ = startLock.Unlock() }()
 	for _, old := range covered {
 		recordPath := filepath.Join(dir, old.ID+global.RunRecordSuffix)
+		if _, err := os.Stat(recordPath); os.IsNotExist(err) {
+			continue // removed already
+		}
 		lockPath := runlock.LockPath(recordPath)
 		// A check of the lock (runlock.Held) holds it for an instant: try a
 		// few times before leaving the record to Runner.Recover.
@@ -238,6 +241,22 @@ func (r *Runner) supersede(project string, covered []RunRecord) {
 		r.removeSuperseded(project, recordPath, lockPath, old.ID)
 		_ = lock.Unlock()
 	}
+}
+
+// supersedeLeft removes, as the run ends, the records of interrupted runs it
+// took over that supersede could not remove when it started: once this run's
+// record is gone nothing names them as replaced, and they must not be resumed
+// and reported again.
+func (r *Runner) supersedeLeft(ar *activeRun) {
+	rec := ar.record()
+	if len(rec.Supersedes) == 0 {
+		return
+	}
+	left := make([]RunRecord, 0, len(rec.Supersedes))
+	for _, id := range rec.Supersedes {
+		left = append(left, RunRecord{ID: id})
+	}
+	r.supersede(rec.Project, left)
 }
 
 // removeSuperseded removes the record and lock file of an interrupted run
@@ -428,13 +447,17 @@ func (ar *activeRun) markNotified(path string) {
 }
 
 // addOutbox records a notification about to be handed to the host, so it is
-// handed over again after a restart until the host confirms it.
+// handed over again after a restart until the host confirms it. The task set
+// counts as reported on from then: it is never built a second time.
 func (ar *activeRun) addOutbox(path string, payload json.RawMessage) {
 	ar.update(func(rec *RunRecord) {
 		if rec.Outbox == nil {
 			rec.Outbox = make(map[string]json.RawMessage)
 		}
 		rec.Outbox[path] = payload
+		if !slices.Contains(rec.Notified, path) {
+			rec.Notified = append(rec.Notified, path)
+		}
 	})
 }
 
