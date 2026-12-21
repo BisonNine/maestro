@@ -72,14 +72,8 @@ func (p *Provider) handleTaskSetCreate(call *toolspec.ToolCall) (*toolspec.Resul
 		}
 	}
 
-	// Validate QA response schema if provided
-	if qaResponseTemplate != "" {
-		schemaContent := p.loadSchemaContent(qaResponseTemplate)
-		if schemaContent != "" {
-			if err := templatespkg.ValidateQASchema(schemaContent); err != nil {
-				return &toolspec.Result{ForLLM: fmt.Sprint("invalid qa_response_template: " + err.Error()), IsError: true}, nil
-			}
-		}
+	if res := p.checkQAResponseTemplate(project, qaResponseTemplate); res != nil {
+		return res, nil
 	}
 
 	skipValidation := parseBool(call.Args, "skip_validation", false)
@@ -197,14 +191,8 @@ func (p *Provider) handleTaskSetUpdate(call *toolspec.ToolCall) (*toolspec.Resul
 		}
 	}
 
-	// Validate QA response schema if being updated
-	if qaResponseTemplate != "" {
-		schemaContent := p.loadSchemaContent(qaResponseTemplate)
-		if schemaContent != "" {
-			if err := templatespkg.ValidateQASchema(schemaContent); err != nil {
-				return &toolspec.Result{ForLLM: fmt.Sprint("invalid qa_response_template: " + err.Error()), IsError: true}, nil
-			}
-		}
+	if res := p.checkQAResponseTemplate(project, qaResponseTemplate); res != nil {
+		return res, nil
 	}
 
 	// Handle skip_validation update
@@ -679,36 +667,24 @@ func (p *Provider) validateInstructionsFile(project, instructionsFile, instructi
 	}
 }
 
-// loadSchemaContent loads schema content from a path.
-// The path format determines the source:
-// - "playbook-name/path/file.json" -> load from playbook
-// - If it starts with '{' -> treat as inline JSON schema
-// - Otherwise -> return empty (cannot validate without project context)
-func (p *Provider) loadSchemaContent(schemaPath string) string {
-	if schemaPath == "" {
-		return ""
+// checkQAResponseTemplate refuses a qa_response_template that task_run would
+// not find (it is looked up as task_run looks it up: playbook, project, then
+// reference) or that is not a valid QA response schema. It returns nil when
+// ref is empty or acceptable, and when the project does not exist, which the
+// task set call itself reports.
+func (p *Provider) checkQAResponseTemplate(project, ref string) *toolspec.Result {
+	if ref == "" || !p.tasks.ProjectExists(project) {
+		return nil
 	}
-
-	// Check if it's an inline JSON schema
-	if strings.HasPrefix(strings.TrimSpace(schemaPath), "{") {
-		return schemaPath
+	// An empty file counts as missing, as task_run counts it.
+	schema, err := p.runner.ResponseSchema(project, ref)
+	if err != nil || schema == "" {
+		return &toolspec.Result{ForLLM: "qa_response_template not found: " + ref + " (looked in the playbook, the project's files, and the reference)", IsError: true}
 	}
-
-	// Check if it's a playbook path (contains '/')
-	if strings.Contains(schemaPath, "/") {
-		parts := strings.SplitN(schemaPath, "/", 2)
-		if len(parts) == 2 && p.playbooks != nil {
-			playbookName := parts[0]
-			path := parts[1]
-			if item, err := p.playbooks.GetFile(playbookName, path, 0, 0); err == nil {
-				return item.Content
-			}
-		}
+	if err := templatespkg.ValidateQASchema(schema); err != nil {
+		return &toolspec.Result{ForLLM: "invalid qa_response_template: " + err.Error(), IsError: true}
 	}
-
-	// Cannot load from project files at task set creation time
-	// (we don't have project context yet, and project files may not exist)
-	return ""
+	return nil
 }
 
 // handleTaskDispatch handles the task_dispatch MCP tool.

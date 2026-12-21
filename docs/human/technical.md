@@ -1260,6 +1260,10 @@ The runner processes tasks in **rounds** rather than retrying individual tasks i
 2. After each round, tasks in waiting/retry status are queued for the next round
 3. Processing continues until all tasks complete or `max_rounds` is reached
 
+Every round selects tasks as the first does: only tasks of the run's own task
+sets, under its `path`, and, for a run given a `type`, only tasks of that
+type.
+
 **Sequential Mode Behavior:**
 - Tasks are assumed to have dependencies on previous tasks
 - If any task doesn't complete (fails, remains in waiting), the round ends immediately
@@ -1503,6 +1507,13 @@ a run, the schemas a run validates responses against, the report a run
 writes, `report_create`, and `task_report`. So the shipped defaults can be
 named directly, with no copy, and a file of the same path in a playbook or
 the project always replaces the shipped one.
+
+`taskset_create` and `taskset_update` look up a `qa_response_template` the
+same way when the task set is written, and refuse one that no source has
+(`qa_response_template not found: <path> (looked in the playbook, the
+project's files, and the reference)`; an empty file counts as missing) or
+that is not a valid QA schema (`invalid qa_response_template: <cause>`). So
+put a project or playbook schema file in place before naming it.
 A template that is found but does not parse is not replaced by a later one:
 the report shows the raw result instead.
 

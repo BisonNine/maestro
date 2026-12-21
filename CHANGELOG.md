@@ -264,3 +264,18 @@ starts with 0.5.16; earlier versions are not recorded here.
 - The document verification table of the reference template
   `templates/default-qa-report.md` was broken: each row started with `- `,
   so it did not render as a table.
+- A `task_run` given a `type` executed tasks of other types in its second
+  and later rounds: when a task of the run's type was retried, every task
+  waiting or due a retry in the run's task sets was picked up, whatever its
+  type. Every round now selects tasks as the first does.
+- **BREAKING:** `taskset_create` and `taskset_update` look up a
+  `qa_response_template` as `task_run` does (playbook, the project's files,
+  then the reference) and refuse one that none of them has
+  (`qa_response_template not found: <path> (looked in the playbook, the
+  project's files, and the reference)`; an empty file counts as missing).
+  Before, only an inline schema or a playbook file was checked; a project
+  file or a shipped reference file was not checked until `task_run`, and a
+  path that did not exist was accepted. A project file that is not a valid
+  QA schema is now refused as `invalid qa_response_template: <cause>`, as an
+  inline or playbook schema already was. Migration: write the schema file
+  (`file_put`) before naming it in `taskset_create` or `taskset_update`.

@@ -1091,9 +1091,9 @@ func (r *Runner) executeEligible(params *runExecutionParams) completionNotice {
 	if runParallel {
 		// Get max concurrency from config
 		maxConcurrent := r.config.Runner().MaxConcurrent
-		r.runParallel(params.ctx, params.req.Project, params.req.Path, params.eligibleTasks, params.result, maxConcurrent, budget, limits)
+		r.runParallel(params.ctx, params.req.Project, params.req.Path, params.req.Type, params.eligibleTasks, params.result, maxConcurrent, budget, limits)
 	} else {
-		r.runSequential(params.ctx, params.req.Project, params.req.Path, params.eligibleTasks, params.result, budget, limits)
+		r.runSequential(params.ctx, params.req.Project, params.req.Path, params.req.Type, params.eligibleTasks, params.result, budget, limits)
 	}
 
 	// Log budget usage
@@ -1125,43 +1125,36 @@ func (r *Runner) IsRunning() bool {
 	return running
 }
 
-// getTasksNeedingRetry returns tasks that are in waiting or retry status and need re-processing.
-// This is used to find tasks that failed schema validation and were set back to waiting.
-// In a recorded run (ctx carries its record) only the run's own task sets
-// count: a task set under the path that the run did not take, such as one of
-// a dispatch in progress, is not the run's to execute.
-func (r *Runner) getTasksNeedingRetry(ctx context.Context, project, path string) []*global.Task {
+// getTasksNeedingRetry returns the tasks a later round of the run executes:
+// those under path, of taskType if set, in waiting or retry status, chosen as
+// round 1 chose them (collectEligible). In a recorded run (ctx carries its
+// record) only the run's own task sets count: a task set under the path that
+// the run did not take, such as one of a dispatch in progress, is not the
+// run's to execute.
+func (r *Runner) getTasksNeedingRetry(ctx context.Context, project, path, taskType string) []*global.Task {
 	taskSetList, err := r.tasks.ListTaskSets(project, path)
 	if err != nil {
 		r.logger.Warnf("Failed to list task sets for retry check: %v", err)
 		return nil
 	}
-	var own []string
-	ar := activeRunFrom(ctx)
-	if ar != nil {
-		own = ar.record().TaskSets
-	}
-
-	var tasksNeedingRetry []*global.Task
-	for _, taskSet := range taskSetList.TaskSets {
-		if ar != nil && !slices.Contains(own, taskSet.Path) {
-			continue
-		}
-		for i := range taskSet.Tasks {
-			task := &taskSet.Tasks[i]
-			if task.Work.Status == global.ExecutionStatusWaiting || task.Work.Status == global.ExecutionStatusRetry {
-				tasksNeedingRetry = append(tasksNeedingRetry, task)
+	if ar := activeRunFrom(ctx); ar != nil {
+		own := ar.record().TaskSets
+		ownList := &tasks.TaskSetListResult{}
+		for _, ts := range taskSetList.TaskSets {
+			if slices.Contains(own, ts.Path) {
+				ownList.TaskSets = append(ownList.TaskSets, ts)
 			}
 		}
+		taskSetList = ownList
 	}
-
+	tasksNeedingRetry, _ := collectEligible(taskSetList, taskType)
 	return tasksNeedingRetry
 }
 
 // runSequential executes tasks one at a time.
 // In sequential mode, tasks are assumed to be dependent on previous tasks completing.
 // If a task is not done (failed, waiting, etc.), the pass ends and we move to the next round.
-func (r *Runner) runSequential(ctx context.Context, project, path string, tasks []*global.Task, result *global.RunResult, budget *runBudget, limits *taskSetLimits) {
+func (r *Runner) runSequential(ctx context.Context, project, path, taskType string, tasks []*global.Task, result *global.RunResult, budget *runBudget, limits *taskSetLimits) {
 	maxRounds := r.config.Runner().MaxRounds
 	runnerConfig := r.config.Runner()
 	roundDelay := time.Duration(runnerConfig.RoundDelaySeconds) * time.Second
@@ -1187,7 +1180,7 @@ func (r *Runner) runSequential(ctx context.Context, project, path string, tasks 
 			tasksToProcess = tasks
 		} else {
 			// Subsequent rounds re-fetch tasks in waiting status
-			tasksToProcess = r.getTasksNeedingRetry(ctx, project, path)
+			tasksToProcess = r.getTasksNeedingRetry(ctx, project, path, taskType)
 			if len(tasksToProcess) == 0 {
 				break // No more tasks need processing
 			}
@@ -1257,7 +1250,7 @@ func (r *Runner) runSequential(ctx context.Context, project, path string, tasks 
 
 		// If we completed the pass with all tasks done, we're finished
 		if passComplete {
-			remaining := r.getTasksNeedingRetry(ctx, project, path)
+			remaining := r.getTasksNeedingRetry(ctx, project, path, taskType)
 			if len(remaining) == 0 {
 				break // All done!
 			}
@@ -1267,7 +1260,7 @@ func (r *Runner) runSequential(ctx context.Context, project, path string, tasks 
 	// Check if max rounds reached with tasks still waiting
 	// Note: We don't mark tasks as failed here - they remain in waiting status
 	// so a future run can pick them up
-	remainingTasks := r.getTasksNeedingRetry(ctx, project, path)
+	remainingTasks := r.getTasksNeedingRetry(ctx, project, path, taskType)
 	if len(remainingTasks) > 0 {
 		r.logger.Warnf("Max rounds (%d) reached with %d task(s) still waiting", maxRounds, len(remainingTasks))
 		r.logToProject(project, fmt.Sprintf("Max rounds (%d) reached with %d task(s) still waiting. Tasks remain in waiting status for future runs.", maxRounds, len(remainingTasks)))
@@ -1277,7 +1270,7 @@ func (r *Runner) runSequential(ctx context.Context, project, path string, tasks 
 // runParallel executes tasks concurrently with a worker pool.
 // In parallel mode, tasks are independent and can run concurrently.
 // If a task fails, other tasks continue. Recovery mode is checked between rounds.
-func (r *Runner) runParallel(ctx context.Context, project, path string, tasks []*global.Task, result *global.RunResult, maxConcurrent int, budget *runBudget, limits *taskSetLimits) {
+func (r *Runner) runParallel(ctx context.Context, project, path, taskType string, tasks []*global.Task, result *global.RunResult, maxConcurrent int, budget *runBudget, limits *taskSetLimits) {
 	var mu sync.Mutex
 	sem := make(chan struct{}, maxConcurrent)
 	maxRounds := r.config.Runner().MaxRounds
@@ -1320,7 +1313,7 @@ func (r *Runner) runParallel(ctx context.Context, project, path string, tasks []
 			tasksToProcess = tasks
 		} else {
 			// Subsequent rounds re-fetch tasks in waiting status
-			tasksToProcess = r.getTasksNeedingRetry(ctx, project, path)
+			tasksToProcess = r.getTasksNeedingRetry(ctx, project, path, taskType)
 			if len(tasksToProcess) == 0 {
 				break // No more tasks need processing
 			}
@@ -1408,7 +1401,7 @@ func (r *Runner) runParallel(ctx context.Context, project, path string, tasks []
 	// Check if max rounds reached with tasks still waiting
 	// Note: We don't mark tasks as failed here - they remain in waiting status
 	// so a future run can pick them up
-	remainingTasks := r.getTasksNeedingRetry(ctx, project, path)
+	remainingTasks := r.getTasksNeedingRetry(ctx, project, path, taskType)
 	if len(remainingTasks) > 0 {
 		r.logger.Warnf("Max rounds (%d) reached with %d task(s) still waiting", maxRounds, len(remainingTasks))
 		r.logToProject(project, fmt.Sprintf("Max rounds (%d) reached with %d task(s) still waiting. Tasks remain in waiting status for future runs.", maxRounds, len(remainingTasks)))
@@ -1908,20 +1901,24 @@ func (r *Runner) reporterFor(project string) *reporting.Reporter {
 	return reporting.New(r.logger, reporting.WithLoaders(r.templateLoaders(project)), reporting.WithFileModes(r.config.DirMode(), r.config.FileMode()))
 }
 
-// loadSchemaContent loads schema content from a path: an inline JSON schema
-// (text starting with '{') as is, otherwise the file found by
-// templateLoaders. It returns "" when there is none.
+// ResponseSchema returns the response schema schemaPath names: an inline JSON
+// schema (text starting with '{') as is, otherwise the file found by the one
+// lookup task_run uses (playbook, project, then reference). The error wraps
+// reporting.ErrNotFound when no source has the file.
+func (r *Runner) ResponseSchema(project, schemaPath string) (string, error) {
+	if strings.HasPrefix(strings.TrimSpace(schemaPath), "{") {
+		return schemaPath, nil
+	}
+	return r.templateLoaders(project).Find(schemaPath)
+}
+
+// loadSchemaContent loads schema content from a path, as ResponseSchema
+// does. It returns "" when there is none.
 func (r *Runner) loadSchemaContent(project, schemaPath string) string {
 	if schemaPath == "" {
 		return ""
 	}
-
-	// Check if it's an inline JSON schema
-	if strings.HasPrefix(strings.TrimSpace(schemaPath), "{") {
-		return schemaPath
-	}
-
-	content, err := r.templateLoaders(project).Find(schemaPath)
+	content, err := r.ResponseSchema(project, schemaPath)
 	if err != nil {
 		r.logger.Warnf("Failed to load schema from path: %s", schemaPath)
 		return ""

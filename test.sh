@@ -2739,6 +2739,38 @@ run_test_expect_fail "13.1.9 Error - create taskset with a negative max_qa" \
     "{\"project\":\"$TEST_PROJECT\",\"path\":\"limits-negative\",\"title\":\"Negative\",\"max_qa\":-1}" \
     "max_qa must be at least 1"
 
+# qa_response_template is looked up as task_run looks it up (playbook,
+# project, reference) and refused when it is missing or not a QA schema.
+run_test "13.1.10 Create taskset whose QA schema is the shipped reference file" \
+    "taskset_create" \
+    "{\"project\":\"$TEST_PROJECT\",\"path\":\"qa-ref-set\",\"title\":\"QA Ref\",\"skip_validation\":true,\"qa_response_template\":\"templates/default-qa-response.json\"}" \
+    '"qa_response_template":"templates/default-qa-response.json"'
+
+run_test_expect_fail "13.1.11 Error - create taskset whose QA schema file does not exist" \
+    "taskset_create" \
+    "{\"project\":\"$TEST_PROJECT\",\"path\":\"qa-missing-set\",\"title\":\"QA Missing\",\"skip_validation\":true,\"qa_response_template\":\"qa-check/missing-qa.json\"}" \
+    "qa_response_template not found: qa-check/missing-qa.json"
+
+run_test "13.1.12 Put a project file that is not a QA schema" \
+    "file_put" \
+    '{"source":"project","project":"'"$TEST_PROJECT"'","path":"qa-check/no-verdict.json","content":"{\"type\":\"object\",\"properties\":{}}"}' \
+    '"created":true'
+
+run_test_expect_fail "13.1.13 Error - create taskset whose project QA schema has no verdict" \
+    "taskset_create" \
+    "{\"project\":\"$TEST_PROJECT\",\"path\":\"qa-invalid-set\",\"title\":\"QA Invalid\",\"skip_validation\":true,\"qa_response_template\":\"qa-check/no-verdict.json\"}" \
+    "invalid qa_response_template"
+
+run_test "13.1.14 Put a project file that is a QA schema" \
+    "file_put" \
+    '{"source":"project","project":"'"$TEST_PROJECT"'","path":"qa-check/bob-qa.json","content":"{\"type\":\"object\",\"properties\":{\"verdict\":{\"type\":\"string\",\"enum\":[\"pass\",\"fail\",\"escalate\"]}},\"required\":[\"verdict\"]}"}' \
+    '"created":true'
+
+run_test "13.1.15 Create taskset whose QA schema is a project file" \
+    "taskset_create" \
+    "{\"project\":\"$TEST_PROJECT\",\"path\":\"qa-project-set\",\"title\":\"QA Project\",\"skip_validation\":true,\"qa_response_template\":\"qa-check/bob-qa.json\"}" \
+    '"qa_response_template":"qa-check/bob-qa.json"'
+
 print_subsection "13.2 taskset_get"
 
 run_test "13.2.1 Get taskset created in 13.1.1" \
@@ -2804,6 +2836,16 @@ run_test "13.4.8 Verify limits unchanged after the refused update" \
     "taskset_get" \
     "{\"project\":\"$TEST_PROJECT\",\"path\":\"$TEST_TASKSET3_PATH\"}" \
     '"max_worker":5,"max_qa":1'
+
+run_test_expect_fail "13.4.9 Error - update taskset to a QA schema file that does not exist" \
+    "taskset_update" \
+    "{\"project\":\"$TEST_PROJECT\",\"path\":\"qa-ref-set\",\"qa_response_template\":\"qa-check/missing-qa.json\"}" \
+    "qa_response_template not found: qa-check/missing-qa.json"
+
+run_test "13.4.10 Update taskset to a QA schema that is a project file" \
+    "taskset_update" \
+    "{\"project\":\"$TEST_PROJECT\",\"path\":\"qa-ref-set\",\"qa_response_template\":\"qa-check/bob-qa.json\"}" \
+    '"qa_response_template":"qa-check/bob-qa.json"'
 
 print_subsection "13.5 task_create"
 
@@ -2952,6 +2994,8 @@ cleanup_silent "taskset_delete" "{\"project\":\"$TEST_PROJECT\",\"path\":\"$TEST
 cleanup_silent "taskset_delete" "{\"project\":\"$TEST_PROJECT\",\"path\":\"dispatch-test\"}"
 cleanup_silent "taskset_delete" "{\"project\":\"$TEST_PROJECT\",\"path\":\"dispatch-cb-test\"}"
 cleanup_silent "taskset_delete" "{\"project\":\"$TEST_PROJECT\",\"path\":\"dispatch-cb-e2e\"}"
+cleanup_silent "taskset_delete" "{\"project\":\"$TEST_PROJECT\",\"path\":\"qa-ref-set\"}"
+cleanup_silent "taskset_delete" "{\"project\":\"$TEST_PROJECT\",\"path\":\"qa-project-set\"}"
 
 # Clean up auto-generated dispatch/* tasksets from 13.10.4 (path is unknown; delete via filesystem)
 echo "  13.11.4 Cleanup auto-generated dispatch tasksets"
