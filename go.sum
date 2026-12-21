@@ -39,8 +39,8 @@ github.com/xeipuuv/gojsonschema v1.2.0 h1:LhYJRs+L4fBtjZUfuSZIKGeVu0QRy8e5Xi7D17
 github.com/xeipuuv/gojsonschema v1.2.0/go.mod h1:anYRn/JVcOK2ZgGU+IjEV4nwlhoK5sQluxsYJ78Id3Y=
 github.com/yosida95/uritemplate/v3 v3.0.2 h1:Ed3Oyj9yrmi9087+NczuL5BwkIc4wvTb5zIM+UJPGz4=
 github.com/yosida95/uritemplate/v3 v3.0.2/go.mod h1:ILOh0sOhIJR3+L/8afwt/kE++YT040gmv5BQTMR2HP4=
-go.bison9.com/agent v0.2.9 h1:ztASk5B3WgBtQIxD7mNU3reKNeQdP8Aafm82B5Oa5J4=
-go.bison9.com/agent v0.2.9/go.mod h1:E6rMESM/r1Fugl/6hThH+6H+NsecNRT0r11vPMOD19A=
+go.bison9.com/agent v0.2.10 h1:msNjE7u5nNuePh4XnR27maQz5E/1zYh35aMvgrMfLuY=
+go.bison9.com/agent v0.2.10/go.mod h1:E6rMESM/r1Fugl/6hThH+6H+NsecNRT0r11vPMOD19A=
 go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=
 go.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
 golang.org/x/sys v0.51.0 h1:GiQbI5SIsPK6ijvHbEJTccHfVpu1NeUOzk2I0ojkU/s=

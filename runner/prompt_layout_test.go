@@ -8,9 +8,12 @@ package runner
 import (
 	"context"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
+
+	"go.bison9.com/agent/toolkit/untrusted"
 
 	"go.bison9.com/maestro/config"
 	"go.bison9.com/maestro/global"
@@ -92,9 +95,13 @@ func TestPrompts_WithoutKnowledge_Layout(t *testing.T) {
 	tr.Wait()
 
 	worker := projectContextBlock + "Follow the rules.\n\n=== TASK PROMPT ===\n\nDo the work.\n\n"
-	qaPrompt := projectContextBlock + "Check the rules.\n\n=== QA TASK PROMPT ===\n\nReview the work.\n\n=== WORK RESULT TO REVIEW ===\n\nok"
+	// The worker's output reaches QA, and QA's response reaches the worker,
+	// as untrusted blocks: each is another model's output, not instructions.
+	qaPrompt := projectContextBlock + "Check the rules.\n\n=== QA TASK PROMPT ===\n\nReview the work.\n\n=== WORK RESULT TO REVIEW ===\n\n" +
+		wantWrapped(global.SourceWorker, "ok")
 	revise := projectContextBlock + "Follow the rules.\n\n=== TASK PROMPT ===\n\nDo the work.\n\n" +
-		"=== QA FEEDBACK ===\n\nThe previous attempt was reviewed by QA and received verdict: fail\n\nFull QA response:\n{\"verdict\":\"fail\"}"
+		"=== QA FEEDBACK ===\n\nThe previous attempt was reviewed by QA and received verdict: fail\n\nFull QA response:\n" +
+		wantWrapped(global.SourceQA, `{"verdict":"fail"}`)
 	want := []string{worker, qaPrompt, revise, qaPrompt}
 
 	got := d.sent()
@@ -102,8 +109,19 @@ func TestPrompts_WithoutKnowledge_Layout(t *testing.T) {
 		t.Fatalf("dispatched %d prompts, want %d:\n%q", len(got), len(want), got)
 	}
 	for i := range want {
-		if got[i] != want[i] {
+		if normIDs(got[i]) != want[i] {
 			t.Errorf("prompt %d:\ngot  %q\nwant %q", i, got[i], want[i])
 		}
 	}
+}
+
+// blockID matches the id of an untrusted block's markers.
+var blockID = regexp.MustCompile(`id=[0-9a-f]{16}>>>`)
+
+// normIDs replaces every block id in s with "ID", so prompts can be compared.
+func normIDs(s string) string { return blockID.ReplaceAllString(s, "id=ID>>>") }
+
+// wantWrapped is untrusted.Wrap(source, content) with its id normalised.
+func wantWrapped(source, content string) string {
+	return normIDs(untrusted.Wrap(source, content))
 }

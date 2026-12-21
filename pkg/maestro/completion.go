@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"go.bison9.com/agent/toolspec"
+
+	"go.bison9.com/maestro/global"
 	"go.bison9.com/maestro/runner"
 )
 
@@ -134,12 +136,14 @@ func notificationResult(cp *runner.CallbackPayload) *toolspec.Result {
 			fmt.Fprintf(&l, "Failure: %s (%s)\n", cp.ErrorMessage, cp.ErrorCode)
 		}
 	}
+	// A task's error can quote a worker command's output, so the model reads
+	// it as an untrusted block after the task's line.
 	for _, t := range cp.Tasks {
-		fmt.Fprintf(&l, "- task %d '%s': %s", t.ID, t.Title, t.Status)
+		fmt.Fprintf(&l, "- task %d '%s': %s. %s\n", t.ID, t.Title, t.Status, t.RetrievalInstruction)
 		if t.Error != "" {
-			fmt.Fprintf(&l, " (error: %s)", t.Error)
+			l.WriteString(global.WrapUntrusted(global.SourceTaskError, t.Error))
+			l.WriteString("\n")
 		}
-		fmt.Fprintf(&l, ". %s\n", t.RetrievalInstruction)
 	}
 
 	return &toolspec.Result{

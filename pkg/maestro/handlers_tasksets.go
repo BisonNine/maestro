@@ -106,7 +106,7 @@ func (p *Provider) handleTaskSetGet(call *toolspec.ToolCall) (*toolspec.Result, 
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
 
-	return createJSONResult(taskSet)
+	return createUntrustedJSONResult(global.SourceTaskRecords, taskSet)
 }
 
 // handleTaskSetList handles the taskset_list MCP tool
@@ -125,7 +125,7 @@ func (p *Provider) handleTaskSetList(call *toolspec.ToolCall) (*toolspec.Result,
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
 
-	return createJSONResult(result)
+	return createUntrustedJSONResult(global.SourceTaskRecords, result)
 }
 
 // handleTaskSetUpdate handles the taskset_update MCP tool
@@ -417,7 +417,7 @@ func (p *Provider) handleTaskGet(call *toolspec.ToolCall) (*toolspec.Result, err
 			"path":                     taskSetPath,
 			"worker_response_template": taskset.WorkerResponseTemplate,
 		}
-		return createJSONResult(result)
+		return createUntrustedJSONResult(global.SourceTaskRecords, result)
 	}
 
 	if path != "" && taskID >= 0 {
@@ -434,7 +434,7 @@ func (p *Provider) handleTaskGet(call *toolspec.ToolCall) (*toolspec.Result, err
 			"task":                     task,
 			"worker_response_template": taskset.WorkerResponseTemplate,
 		}
-		return createJSONResult(result)
+		return createUntrustedJSONResult(global.SourceTaskRecords, result)
 	}
 
 	return &toolspec.Result{ForLLM: "either uuid or (path and id) is required", IsError: true}, nil
@@ -460,7 +460,7 @@ func (p *Provider) handleTaskList(call *toolspec.ToolCall) (*toolspec.Result, er
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
 
-	return createJSONResult(result)
+	return createUntrustedJSONResult(global.SourceTaskRecords, result)
 }
 
 // taskUpdateWorkStatuses are the values task_update accepts for work_status.

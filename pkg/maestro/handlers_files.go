@@ -139,6 +139,18 @@ func (p *Provider) handleFileCopy(call *toolspec.ToolCall) (*toolspec.Result, er
 	return createJSONResult(result)
 }
 
+// fileResult is the result of a tool that reads files. A project's files
+// are imported files, converted documents and what workers wrote, so their
+// names, summaries and content reach the model as one untrusted block.
+// Playbooks (written by the operator or the orchestrator, as instructions)
+// and Maestro's reference documents stay plain.
+func fileResult(source string, data interface{}) (*toolspec.Result, error) {
+	if source == "project" {
+		return createUntrustedJSONResult(global.SourceProjectFiles, data)
+	}
+	return createJSONResult(data)
+}
+
 // fileOwner resolves the file operation's domain (source) and its owner name
 // (a project or playbook name; empty for reference). writable rejects the
 // read-only reference domain. requireName enforces an owner name for the
@@ -209,7 +221,7 @@ func (p *Provider) handleFileList(call *toolspec.ToolCall) (*toolspec.Result, er
 		result["count"] = len(items)
 	}
 
-	return createJSONResult(result)
+	return fileResult(source, result)
 }
 
 // handleFileGet reads a file from a project, playbook, or reference domain.
@@ -240,7 +252,7 @@ func (p *Provider) handleFileGet(call *toolspec.ToolCall) (*toolspec.Result, err
 		return &toolspec.Result{ForLLM: err.Error(), IsError: true}, nil
 	}
 
-	return createJSONResult(item)
+	return fileResult(source, item)
 }
 
 // handleFilePut creates or updates a file in a project or playbook.
@@ -426,7 +438,7 @@ func (p *Provider) handleFileSearch(call *toolspec.ToolCall) (*toolspec.Result, 
 		result["count"] = len(items)
 	}
 
-	return createJSONResult(result)
+	return fileResult(source, result)
 }
 
 // ImportAndConvertResult combines import and optional conversion results

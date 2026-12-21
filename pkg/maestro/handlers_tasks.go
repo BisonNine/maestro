@@ -114,7 +114,7 @@ func (p *Provider) handleTaskResults(call *toolspec.ToolCall) (*toolspec.Result,
 		return &toolspec.Result{ForLLM: fmt.Sprintf("failed to get results: %v", err), IsError: true}, nil
 	}
 
-	return createJSONResult(result)
+	return createUntrustedJSONResult(global.SourceTaskResults, result)
 }
 
 // handleTaskResultGet handles the task_result_get MCP tool
@@ -174,7 +174,7 @@ func (p *Provider) handleTaskResultGet(call *toolspec.ToolCall) (*toolspec.Resul
 				WorkerErrorCode:        task.Work.ErrorCode,
 				QAEnabled:              task.QA.Enabled,
 			}
-			return createJSONResult(response)
+			return createUntrustedJSONResult(global.SourceTaskResults, response)
 		}
 		return &toolspec.Result{ForLLM: fmt.Sprintf("failed to read result file: %v", err), IsError: true}, nil
 	}
@@ -210,7 +210,7 @@ func (p *Provider) handleTaskResultGet(call *toolspec.ToolCall) (*toolspec.Resul
 		response.QAError = taskResult.QA.Error
 	}
 
-	return createJSONResult(response)
+	return createUntrustedJSONResult(global.SourceTaskResults, response)
 }
 
 // handleTaskReport handles the task_report MCP tool
@@ -338,5 +338,5 @@ func (p *Provider) handleTaskReport(call *toolspec.ToolCall) (*toolspec.Result, 
 		}
 	}
 
-	return &toolspec.Result{ForLLM: content}, nil
+	return &toolspec.Result{ForLLM: global.WrapUntrusted(global.SourceReport, content)}, nil
 }

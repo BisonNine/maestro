@@ -284,6 +284,20 @@ func createJSONResult(data interface{}) (*toolspec.Result, error) {
 	return &toolspec.Result{ForLLM: string(b)}, nil
 }
 
+// createUntrustedJSONResult is createJSONResult for a result that carries
+// text from a model, a file or a command: the whole JSON payload is one
+// untrusted block from source (global.WrapUntrusted), as the agent SDK's own
+// tools do. The JSON inside is unchanged, so a client that parses the result
+// takes it out with untrusted.Unwrap first.
+func createUntrustedJSONResult(source string, data interface{}) (*toolspec.Result, error) {
+	res, err := createJSONResult(data)
+	if err != nil || res.IsError {
+		return res, err
+	}
+	res.ForLLM = global.WrapUntrusted(source, res.ForLLM)
+	return res, nil
+}
+
 func parseString(args map[string]any, key string, def string) string {
 	if val, ok := args[key]; ok {
 		if s, ok := val.(string); ok {

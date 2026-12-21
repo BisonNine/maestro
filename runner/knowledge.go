@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"strings"
 
+	"go.bison9.com/agent/toolkit/untrusted"
+
 	"go.bison9.com/maestro/global"
 	"go.bison9.com/maestro/knowledge"
 )
@@ -44,6 +46,10 @@ func (r *Runner) knowledgeSource() knowledge.Source {
 // its includes (one level deep, in declared order); then the query's passages
 // in rank order while they fit in global.DefaultKnowledgeBytes, followed by a
 // count of those left out.
+//
+// What the knowledge base returns is data, not instructions: the records and
+// passages are one untrusted block (global.SourceKnowledge) after the
+// section's heading, and the block counts against the budget.
 func (r *Runner) knowledgeSection(ctx context.Context, task *global.Task) (string, error) {
 	req := task.Work.Knowledge
 	if req == nil {
@@ -57,10 +63,13 @@ func renderKnowledge(ctx context.Context, src knowledge.Source, req *global.Know
 		return "", fmt.Errorf("knowledge bases are not available (%s)", describeKnowledge(req))
 	}
 
-	var sb strings.Builder
-	sb.WriteString("=== KNOWLEDGE ===\n\n")
-	fmt.Fprintf(&sb, "Knowledge base: %s\n\n", req.KB)
+	header := fmt.Sprintf("=== KNOWLEDGE ===\n\nKnowledge base: %s\n\n", req.KB)
+	// fixed is the section's size apart from the block's content: the
+	// heading, the block's notice and markers, and the "\n\n" that closes
+	// the section. The content is the body without its trailing newlines.
+	fixed := len(header) + len(untrusted.Wrap(global.SourceKnowledge, "")) + 2
 
+	var sb strings.Builder // the body: records, then passages
 	seen := make(map[string]bool)
 	for _, id := range req.Include {
 		// A listed record already shown as an include is still fetched: its
@@ -100,10 +109,9 @@ func renderKnowledge(ctx context.Context, src knowledge.Source, req *global.Know
 		}
 	}
 
-	// +1 for the newline that closes the section.
-	if sb.Len()+1 > budget {
+	if size := fixed + len(strings.TrimRight(sb.String(), "\n")); size > budget {
 		return "", fmt.Errorf("knowledge base %q: the required concepts (%s) take %d bytes, more than the %d-byte limit",
-			req.KB, strings.Join(req.Include, ", "), sb.Len()+1, budget)
+			req.KB, strings.Join(req.Include, ", "), size, budget)
 	}
 
 	if req.Query != "" {
@@ -115,11 +123,29 @@ func renderKnowledge(ctx context.Context, src knowledge.Source, req *global.Know
 		if err != nil {
 			return "", fmt.Errorf("knowledge base %q, query %q: %w", req.KB, req.Query, err)
 		}
-		writePassages(&sb, req.Query, hits, seen, budget)
+		// The passages end in one newline, which the block's content drops.
+		writePassages(&sb, req.Query, hits, seen, budget-fixed-sb.Len()+1)
 	}
 
-	sb.WriteString("\n")
-	return sb.String(), nil
+	section := header + untrusted.Wrap(global.SourceKnowledge, strings.TrimRight(sb.String(), "\n")) + "\n\n"
+	if len(section) > budget {
+		// Each piece was neutralised alone, so this happens only when the
+		// knowledge base's text forms a control token across two pieces and
+		// its replacement is longer: cut the block, keeping its end marker.
+		section = untrusted.Truncate(section, budget-2) + "\n\n"
+	}
+	return section, nil
+}
+
+// kbText is text from the knowledge base, ready to measure and put in the
+// block: a block the source already made is taken apart (blocks are not
+// nested) and control tokens are neutralised, so wrapping does not change its
+// length.
+func kbText(s string) string {
+	if content, ok := untrusted.Unwrap(s); ok {
+		s = content
+	}
+	return untrusted.Neutralise(s)
 }
 
 // recordID is the record's own ID, or fallback when the source left it empty.
@@ -131,18 +157,22 @@ func recordID(rec *knowledge.Record, fallback string) string {
 }
 
 func writeRecord(sb *strings.Builder, rec *knowledge.Record, id, includedBy string) {
-	heading := id
+	heading := kbText(id)
 	if rec.Title != "" {
-		heading += ": " + rec.Title
+		heading += ": " + kbText(rec.Title)
 	}
 	if includedBy != "" {
-		heading += " (included by " + includedBy + ")"
+		heading += " (included by " + kbText(includedBy) + ")"
 	}
 	fmt.Fprintf(sb, "--- %s ---\n", heading)
 	if len(rec.Sources) > 0 {
-		fmt.Fprintf(sb, "Sources: %s\n", strings.Join(rec.Sources, "; "))
+		sources := make([]string, len(rec.Sources))
+		for i, src := range rec.Sources {
+			sources[i] = kbText(src)
+		}
+		fmt.Fprintf(sb, "Sources: %s\n", strings.Join(sources, "; "))
 	}
-	if body := strings.TrimRight(rec.Body, "\n"); body != "" {
+	if body := strings.TrimRight(kbText(rec.Body), "\n"); body != "" {
 		sb.WriteString(body)
 		sb.WriteString("\n")
 	}
@@ -150,12 +180,12 @@ func writeRecord(sb *strings.Builder, rec *knowledge.Record, id, includedBy stri
 }
 
 // writePassages appends the query's passages in rank order, skipping concepts
-// already shown, while the section (with the count of passages left out and
-// its closing newline) stays within budget. Whatever does not fit at all,
-// even the heading, is left out.
-func writePassages(sb *strings.Builder, query string, hits []knowledge.Hit, seen map[string]bool, budget int) {
+// already shown, while they (with their heading and the count of passages
+// left out) take at most limit bytes. Whatever does not fit at all, even the
+// heading, is left out.
+func writePassages(sb *strings.Builder, query string, hits []knowledge.Hit, seen map[string]bool, limit int) {
 	if len(hits) == 0 {
-		if msg := fmt.Sprintf("No passages matched \"%s\".\n", query); sb.Len()+len(msg)+1 <= budget {
+		if msg := fmt.Sprintf("No passages matched \"%s\".\n", query); len(msg) <= limit {
 			sb.WriteString(msg)
 		}
 		return
@@ -167,13 +197,13 @@ func writePassages(sb *strings.Builder, query string, hits []knowledge.Hit, seen
 			continue
 		}
 		seen[h.ID] = true
-		cite := h.ID
+		cite := kbText(h.ID)
 		if h.Section != "" {
-			cite += " § " + h.Section
+			cite += " § " + kbText(h.Section)
 		}
-		text := h.Passage
+		text := strings.TrimRight(kbText(h.Passage), "\n")
 		if h.Title != "" {
-			text = h.Title + ": " + text
+			text = kbText(h.Title) + ": " + text
 		}
 		lines = append(lines, fmt.Sprintf("[%s] %s\n", cite, text))
 	}
@@ -182,8 +212,7 @@ func writePassages(sb *strings.Builder, query string, hits []knowledge.Hit, seen
 	}
 
 	// Keep the longest rank-order prefix that fits together with the count of
-	// the passages left out. The "\n" that closes the section counts too.
-	limit := budget - 1 - sb.Len()
+	// the passages left out.
 	header := fmt.Sprintf("Passages matching \"%s\":\n", query)
 	for i := range lines {
 		lines[i] = fmt.Sprintf("%d. %s", i+1, lines[i])

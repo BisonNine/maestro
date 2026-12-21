@@ -3175,7 +3175,8 @@ func (r *Runner) buildQAPrompt(project, path string, task *global.Task, knowledg
 		return "", fmt.Errorf("work result not found in results file")
 	}
 
-	sb.WriteString(fullResult)
+	// The work is another model's output: QA reads it as data.
+	sb.WriteString(global.WrapUntrusted(global.SourceWorker, fullResult))
 
 	return sb.String(), nil
 }
@@ -3255,7 +3256,8 @@ func (r *Runner) reviseWork(ctx context.Context, project, path string, task *glo
 	if data, err := os.ReadFile(resultPath); err == nil {
 		var taskResult global.TaskResult
 		if err := json.Unmarshal(data, &taskResult); err == nil && taskResult.QA != nil {
-			sb.WriteString(taskResult.QA.Response)
+			// QA's response is another model's output: the worker reads it as data.
+			sb.WriteString(global.WrapUntrusted(global.SourceQA, taskResult.QA.Response))
 		} else {
 			sb.WriteString("(QA response not found in results file)")
 		}

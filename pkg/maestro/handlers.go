@@ -188,7 +188,7 @@ func (p *Provider) handleProjectLogGet(call *toolspec.ToolCall) (*toolspec.Resul
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
 
-	return createJSONResult(logResult)
+	return createUntrustedJSONResult(global.SourceProjectLog, logResult)
 }
 
 // LLM handlers
@@ -226,7 +226,13 @@ func (p *Provider) handleLLMDispatch(call *toolspec.ToolCall) (*toolspec.Result,
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
 
-	return createJSONResult(result)
+	return llmDispatchResult(result)
+}
+
+// llmDispatchResult is llm_dispatch's result: the model's answer, as one
+// untrusted block.
+func llmDispatchResult(result *llm.DispatchResult) (*toolspec.Result, error) {
+	return createUntrustedJSONResult(global.SourceLLMDispatch, result)
 }
 
 func (p *Provider) handleLLMTest(call *toolspec.ToolCall) (*toolspec.Result, error) {

@@ -52,7 +52,7 @@ func (p *Provider) handleListGet(call *toolspec.ToolCall) (*toolspec.Result, err
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
 
-	return createJSONResult(result)
+	return createUntrustedJSONResult(global.SourceList, result)
 }
 
 func (p *Provider) handleListGetSummary(call *toolspec.ToolCall) (*toolspec.Result, error) {
@@ -75,7 +75,7 @@ func (p *Provider) handleListGetSummary(call *toolspec.ToolCall) (*toolspec.Resu
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
 
-	return createJSONResult(result)
+	return createUntrustedJSONResult(global.SourceList, result)
 }
 
 func (p *Provider) handleListCreate(call *toolspec.ToolCall) (*toolspec.Result, error) {
@@ -508,7 +508,7 @@ func (p *Provider) handleListItemGet(call *toolspec.ToolCall) (*toolspec.Result,
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
 
-	return createJSONResult(item)
+	return createUntrustedJSONResult(global.SourceList, item)
 }
 
 func (p *Provider) handleListItemSearch(call *toolspec.ToolCall) (*toolspec.Result, error) {
@@ -539,7 +539,7 @@ func (p *Provider) handleListItemSearch(call *toolspec.ToolCall) (*toolspec.Resu
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
 
-	return createJSONResult(result)
+	return createUntrustedJSONResult(global.SourceList, result)
 }
 
 // List Task Creation Handler

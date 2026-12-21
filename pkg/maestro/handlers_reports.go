@@ -48,7 +48,7 @@ func (p *Provider) handleReportGet(call *toolspec.ToolCall) (*toolspec.Result, e
 	if err != nil {
 		return &toolspec.Result{ForLLM: fmt.Sprint(err.Error()), IsError: true}, nil
 	}
-	return createJSONResult(item)
+	return createUntrustedJSONResult(global.SourceReport, item)
 }
 
 // handleReportWrite drives the report session lifecycle: action=start begins a
