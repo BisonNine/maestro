@@ -281,6 +281,11 @@ type RunRequest struct {
 	// with Runner.Delivered; after a restart, Runner.Recover hands the
 	// unconfirmed ones over again.
 	ConfirmDelivery bool `json:"-"`
+	// RunID, when set, is the id the run's record gets (and so RunInfo.ID
+	// and CallbackPayload.RunID): a UUID in canonical form, chosen before
+	// the run starts so that a host can bind its Target to it. Empty means
+	// Maestro chooses one.
+	RunID string `json:"-"`
 }
 
 // RunResult represents the result of a runner execution

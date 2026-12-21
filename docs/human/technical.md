@@ -1391,6 +1391,9 @@ last confirmation or until the process stops. It is not a run in progress and
 hands the unconfirmed notifications, and only those, to the host again
 unchanged. The host must call `Runner.Delivered` for every notification it
 is handed, a repeat included: a repeat is owed a confirmation of its own.
+`Runner.Delivered` ignores, with a warning in the log, a project that is not
+a valid project name (empty, `.`, `..`, or with `/` or `\`): it never looks
+outside the projects directory.
 
 Delivery is **at least once**. A notification is recorded as owed before it
 is handed over, and as handed over (or confirmed) only after, so a stop in
@@ -1413,11 +1416,28 @@ again, after that process restarts or by its next `Recover`.
 An embedding host (one that passes `maestro.HostDeps` to the provider) wires
 recovery with these, all additive:
 
-- `HostDeps.CompletionTarget func(*toolspec.ToolCall) json.RawMessage`:
-  called once when `task_run` or `task_dispatch` starts; the host returns
-  whatever identifies where the notification goes (for example a chat or an
-  agent). Maestro stores it in the run record and gives it back after a
-  restart.
+- `HostDeps.CompletionTarget func(call *toolspec.ToolCall, run
+  maestro.CompletionInfo) json.RawMessage`: called once when `task_run` or
+  `task_dispatch` starts, after the project is found and before the run
+  starts; the host returns whatever identifies where the notification goes
+  (for example a chat or an agent). Maestro stores it in the run record and
+  gives it back after a restart. `CompletionInfo` names the run:
+  - `Project`: the project's name as its directory is named. It differs
+    from the call's `project` argument only on a filesystem that ignores
+    letter case.
+  - `RunID`: the id of the run's record (`runs/<RunID>.json`), chosen before
+    the call.
+  - `Kind`: `run` (`task_run`) or `dispatch` (`task_dispatch`).
+
+  The run's record is created with that id in that project, so
+  `RunInfo.ID` (after a restart) and `Delivery.RunID` equal `RunID`, and
+  `RunInfo.Project` and `Delivery.Project` equal `Project`. Run records sit
+  in a directory that tools can write, so a host that relies on its target
+  should sign it, binding it to `Project` and `RunID`, and check that
+  binding against `RunInfo` and `Delivery`: a target copied into another
+  record then no longer matches. `CompletionTarget` is called even when the
+  run then does not start (another run of the project is in progress, or
+  nothing is eligible); no record exists for that id.
 - `HostDeps.Deliver func(maestro.Delivery)`: with `CompletionTarget`, the
   notifications of runs started by tool calls go here instead of to
   `call.Notify`, and each must be confirmed with `Runner.Delivered`.

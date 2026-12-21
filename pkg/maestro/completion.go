@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/google/uuid"
 	"go.bison9.com/agent/toolspec"
 
 	"go.bison9.com/maestro/global"
@@ -25,6 +26,21 @@ type Delivery struct {
 	Path    string           // the task set the notification reports on
 	Target  json.RawMessage  // the run's target (HostDeps.CompletionTarget)
 	Result  *toolspec.Result // the notification
+}
+
+// CompletionInfo names the run HostDeps.CompletionTarget is asked about.
+type CompletionInfo struct {
+	// Project is the project's name as its directory is named, which is how
+	// Maestro names it in the run's record, RunInfo and Delivery; it differs
+	// from the tool call's project argument only on a filesystem that ignores
+	// letter case.
+	Project string
+	// RunID is the id the run's record will have: RunInfo.ID after a
+	// restart, and Delivery.RunID.
+	RunID string
+	// Kind is global.RunKindRun (task_run) or global.RunKindDispatch
+	// (task_dispatch), as RunInfo.Kind.
+	Kind string
 }
 
 // CompletionSink returns a runner.CompletionSink that renders each completion
@@ -43,11 +59,11 @@ func CompletionSink(target json.RawMessage, deliver func(Delivery)) runner.Compl
 }
 
 // completionFor returns what task_run and task_dispatch hand the runner for a
-// call: the run's target, the completion sink, and whether the host confirms
-// deliveries (HostDeps.Deliver).
-func (p *Provider) completionFor(call *toolspec.ToolCall) (target json.RawMessage, sink runner.CompletionSink, confirm bool) {
+// call starting run: the run's target, the completion sink, and whether the
+// host confirms deliveries (HostDeps.Deliver).
+func (p *Provider) completionFor(call *toolspec.ToolCall, run CompletionInfo) (target json.RawMessage, sink runner.CompletionSink, confirm bool) {
 	if p.completionTarget != nil {
-		target = p.completionTarget(call)
+		target = p.completionTarget(call, run)
 	}
 	if p.deliver != nil && target != nil {
 		return target, CompletionSink(target, p.deliver), true
@@ -157,4 +173,15 @@ func notificationResult(cp *runner.CallbackPayload) *toolspec.Result {
 		ForUser: u.String(),
 		IsError: failed,
 	}
+}
+
+// newCompletionInfo names a new run of kind in project, for completionFor and
+// the run's request: the project as its directory is named, and a fresh run
+// id. It fails if the project does not exist.
+func (p *Provider) newCompletionInfo(project, kind string) (CompletionInfo, error) {
+	name, err := p.runner.ProjectName(project)
+	if err != nil {
+		return CompletionInfo{}, err
+	}
+	return CompletionInfo{Project: name, RunID: uuid.New().String(), Kind: kind}, nil
 }

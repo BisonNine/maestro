@@ -41,6 +41,8 @@ const (
 	killDispatch  = "dispatch"  // in the worker call of a task_dispatch
 	killConfirm   = "confirm"   // two task sets delivered, only one confirmed
 	killOutbox    = "outbox"    // ConfirmDelivery: notification recorded, kept in the sink
+	killIDRun     = "id-run"    // as killWorker, with run id chosenRunID
+	killIDDisp    = "id-disp"   // as killDispatch, with run id chosenRunID
 )
 
 // recoverTarget is the target the helper's runs carry.
@@ -69,7 +71,7 @@ func TestRecoverHelperProcess(t *testing.T) {
 	switch mode {
 	case killPreflight:
 		d.blockTest = true
-	case killWorker, killDispatch:
+	case killWorker, killDispatch, killIDRun, killIDDisp:
 		d.blockAt = global.RunStageWorker
 	case killQA:
 		d.blockAt = global.RunStageQA
@@ -84,6 +86,11 @@ func TestRecoverHelperProcess(t *testing.T) {
 	tr := newRecordRunner(t, dir, d, "")
 
 	req := &global.RunRequest{Project: recProject, Target: json.RawMessage(recoverTarget)}
+	runID := ""
+	if mode == killIDRun || mode == killIDDisp {
+		runID = chosenRunID
+	}
+	req.RunID = runID
 	var notify CompletionSink
 	switch mode {
 	case killOutbox:
@@ -109,9 +116,9 @@ func TestRecoverHelperProcess(t *testing.T) {
 		}
 	}
 
-	if mode == killDispatch {
+	if mode == killDispatch || mode == killIDDisp {
 		if _, err := tr.RunDispatch(context.Background(), &DispatchRequest{
-			Project: recProject, Prompt: "Do the work.", Target: json.RawMessage(recoverTarget),
+			Project: recProject, Prompt: "Do the work.", Target: json.RawMessage(recoverTarget), RunID: runID,
 		}, nil); err != nil {
 			t.Fatalf("helper RunDispatch: %v", err)
 		}
@@ -470,4 +477,37 @@ func TestRecover_KilledWhileHandingOver(t *testing.T) {
 	}
 	fresh.Delivered(recProject, rec.ID, "main")
 	wantNoRunFiles(t, fresh)
+}
+
+// TestRecover_ChosenRunIDAfterKill: after a restart, a run or dispatch
+// started with a chosen run id is described to the host (RunInfo) and
+// reports (CallbackPayload) with that id and its project's name.
+func TestRecover_ChosenRunIDAfterKill(t *testing.T) {
+	for mode, kind := range map[string]string{killIDRun: global.RunKindRun, killIDDisp: global.RunKindDispatch} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			tr := newRecordRunner(t, dir, &stageDispatcher{}, "")
+			if kind == global.RunKindRun {
+				addTask(t, tr, "", false)
+			}
+			kill := startKillHelper(t, dir, mode)
+			if id := onlyRecordID(t, tr); id != chosenRunID {
+				t.Errorf("record id = %s, want %s", id, chosenRunID)
+			}
+			kill()
+
+			fresh := newRecordRunner(t, dir, newStageDispatcher(""), "")
+			sink := &sinkRecorder{}
+			var asked []RunInfo
+			fresh.Recover(RecoverOptions{Resume: true, Attach: sink.attach(&asked)})
+			fresh.Wait()
+			if len(asked) != 1 || asked[0].ID != chosenRunID || asked[0].Kind != kind || asked[0].Project != recProject {
+				t.Errorf("Attach asked about %+v, want run %s (%s) of %s", asked, chosenRunID, kind, recProject)
+			}
+			got := sink.got()
+			if len(got) != 1 || got[0].RunID != chosenRunID || got[0].Project != recProject {
+				t.Errorf("callbacks = %+v, want one for run %s of %s", got, chosenRunID, recProject)
+			}
+		})
+	}
 }

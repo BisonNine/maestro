@@ -746,10 +746,14 @@ func (r *Runner) Run(ctx context.Context, req *global.RunRequest, notify Complet
 		billing.host = r.hostBillingFor(ctx)
 	}
 
-	// Validate project exists
-	if !r.tasks.ProjectExists(req.Project) {
-		return nil, fmt.Errorf("project not found: %s", req.Project)
+	// Validate project exists, and name it as its directory is named.
+	project, err := r.ProjectName(req.Project)
+	if err != nil {
+		return nil, err
 	}
+	canonical := *req
+	canonical.Project = project
+	req = &canonical
 
 	// List task sets to determine if any require validation (i.e., have SkipValidation=false)
 	taskSetListForCheck, err := r.tasks.ListTaskSets(req.Project, req.Path)
@@ -801,6 +805,7 @@ func (r *Runner) Run(ctx context.Context, req *global.RunRequest, notify Complet
 		return alreadyRunning, nil
 	}
 	run, start, err := r.startRun(RunRecord{
+		ID:              req.RunID,
 		Kind:            global.RunKindRun,
 		Project:         req.Project,
 		Path:            req.Path,
@@ -3823,6 +3828,8 @@ type DispatchRequest struct {
 	Target json.RawMessage `json:"-"`
 	// ConfirmDelivery is as for global.RunRequest.
 	ConfirmDelivery bool `json:"-"`
+	// RunID is as for global.RunRequest.
+	RunID string `json:"-"`
 }
 
 // DispatchResult is returned immediately from RunDispatch
@@ -3842,10 +3849,14 @@ type DispatchResult struct {
 // caller's request context; its values (not its cancellation) are carried into
 // the asynchronous execution, see detachContext.
 func (r *Runner) RunDispatch(ctx context.Context, req *DispatchRequest, notify CompletionSink) (*DispatchResult, error) {
-	// Validate project exists
-	if !r.tasks.ProjectExists(req.Project) {
-		return nil, fmt.Errorf("project not found: %s", req.Project)
+	// Validate project exists, and name it as its directory is named.
+	project, err := r.ProjectName(req.Project)
+	if err != nil {
+		return nil, err
 	}
+	canonical := *req
+	canonical.Project = project
+	req = &canonical
 
 	// Auto-generate path if not provided
 	path := req.Path
@@ -3875,6 +3886,7 @@ func (r *Runner) RunDispatch(ctx context.Context, req *DispatchRequest, notify C
 	// concurrently with runs and with each other. A record whose task set
 	// never came to exist is removed by Runner.Recover.
 	run, _, err := r.startRun(RunRecord{
+		ID:              req.RunID,
 		Kind:            global.RunKindDispatch,
 		Project:         req.Project,
 		Path:            path,
