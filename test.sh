@@ -281,11 +281,16 @@ run_test() {
 }
 
 # Run test expecting failure
+# host_error ($5), when given, is the wording of the host's own argument check
+# for the same refusal: in MODE=host the host checks a call's arguments
+# against the tool's schema before Maestro sees it, so either wording passes
+# there. In stdio mode only Maestro's wording passes.
 run_test_expect_fail() {
     local test_name="$1"
     local tool="$2"
     local params="$3"
     local expected_error="$4"
+    local host_error="${5:-}"
 
     echo "  ${test_name}"
     result=$(probe_call "$tool" "$params")
@@ -294,6 +299,9 @@ run_test_expect_fail() {
         if [ -n "$expected_error" ]; then
             if printf '%s\n' "$result" | grep -qi "$expected_error"; then
                 echo "    ${GREEN}PASS${NC}: Got expected error: $expected_error"
+                PASS_COUNT=$((PASS_COUNT + 1))
+            elif [ "$MODE" = "host" ] && [ -n "$host_error" ] && printf '%s\n' "$result" | grep -qi "$host_error"; then
+                echo "    ${GREEN}PASS${NC}: Got the host's error: $host_error"
                 PASS_COUNT=$((PASS_COUNT + 1))
             else
                 echo "    ${RED}FAIL${NC}: Failed but with a different error (expected: $expected_error)"
@@ -1632,7 +1640,8 @@ run_test "6.5.2b Update task set parallel back with a boolean" \
 run_test_expect_fail "6.5.2c Error - task set parallel that is not true or false" \
     "taskset_update" \
     "{\"project\":\"$TEST_PROJECT\",\"path\":\"analysis\",\"parallel\":\"yes\"}" \
-    "parallel must be true or false"
+    "parallel must be true or false" \
+    '"parallel" must be true or false'
 
 print_subsection "6.6 Delete Task"
 run_test "6.6.1 Delete task" \
@@ -2075,7 +2084,8 @@ run_test "11.2.5 Get list summary" \
 run_test_expect_fail "11.2.5a Error - list summary limit is not a number" \
     "list_get_summary" \
     '{"list":"requirements","project":"list-test-proj","limit":"many"}' \
-    "limit must be a number"
+    "limit must be a number" \
+    '"limit" must be a number'
 
 run_test "11.2.6 Create list in playbook" \
     "list_create" \
@@ -3613,7 +3623,8 @@ run_test "14.7.6 End report session after report_create" \
 run_test_expect_fail "14.7.7 Report create without project fails" \
     "report_create" \
     '{}' \
-    "project parameter is required"
+    "project parameter is required" \
+    '"project" is required'
 
 # Clean up report-test taskset
 run_test "14.7.8 Delete report-test taskset" \
@@ -3656,17 +3667,20 @@ fi
 run_test_expect_fail "14.8.5 Supervisor update without project fails" \
     "supervisor_update" \
     '{"uuid":"test","response":"test"}' \
-    "project parameter is required"
+    "project parameter is required" \
+    '"project" is required'
 
 run_test_expect_fail "14.8.6 Supervisor update without uuid fails" \
     "supervisor_update" \
     "{\"project\":\"$TEST_PROJECT\",\"response\":\"test\"}" \
-    "uuid parameter is required"
+    "uuid parameter is required" \
+    '"uuid" is required'
 
 run_test_expect_fail "14.8.7 Supervisor update without response fails" \
     "supervisor_update" \
     "{\"project\":\"$TEST_PROJECT\",\"uuid\":\"test\"}" \
-    "response parameter is required"
+    "response parameter is required" \
+    '"response" is required'
 
 run_test_expect_fail "14.8.8 Supervisor update with invalid uuid fails" \
     "supervisor_update" \

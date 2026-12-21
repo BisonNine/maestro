@@ -139,6 +139,14 @@ func (s *Service) GetFilesDir(project string) string {
 	return filepath.Join(s.getProjectDir(project), "files")
 }
 
+// ValidateName reports whether name is a valid project name: a single path
+// component of letters, digits, hyphens and underscores, as Maestro creates
+// them. A name that fails it never names a directory under the projects
+// directory.
+func ValidateName(name string) error {
+	return validateProjectName(name)
+}
+
 // validateProjectName validates a project or subproject name
 func validateProjectName(name string) error {
 	if name == "" {

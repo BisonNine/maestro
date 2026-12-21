@@ -44,7 +44,12 @@ func (p *Provider) handleTaskRun(call *toolspec.ToolCall) (*toolspec.Result, err
 		Parallel: optionalBool(call.Args, "parallel"),
 	}
 
-	target, sink, confirm := p.completionFor(call)
+	run, err := p.newCompletionInfo(project, global.RunKindRun)
+	if err != nil {
+		return &toolspec.Result{ForLLM: fmt.Sprintf("failed to run tasks: %v", err), IsError: true}, nil
+	}
+	target, sink, confirm := p.completionFor(call, run)
+	runReq.Project, runReq.RunID = run.Project, run.RunID
 	runReq.Target, runReq.ConfirmDelivery = target, confirm
 
 	result, err := p.runner.Run(call.Ctx, runReq, sink)

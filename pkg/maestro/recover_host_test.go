@@ -91,7 +91,7 @@ func TestTaskRun_HostCompletionHooks(t *testing.T) {
 			targetCalls := 0
 			host := HostDeps{
 				Dispatcher: stubDispatcher{},
-				CompletionTarget: func(*toolspec.ToolCall) json.RawMessage {
+				CompletionTarget: func(*toolspec.ToolCall, CompletionInfo) json.RawMessage {
 					targetCalls++
 					return json.RawMessage(`{"chat":"alice"}`)
 				},
@@ -145,6 +145,87 @@ func TestTaskRun_HostCompletionHooks(t *testing.T) {
 				t.Errorf("record: target %s, confirm %t", rec.Target, rec.ConfirmDelivery)
 			}
 			p.runner.Delivered(d.Project, d.RunID, d.Path)
+			if left := runRecordFiles(t, p); len(left) != 0 {
+				t.Errorf("records after confirmation: %v", left)
+			}
+		})
+	}
+}
+
+// TestCompletionTarget_NamesTheRun: CompletionTarget is told the run's
+// project, id and kind before the run starts; the record has that id, and
+// the delivery carries it, for task_run and task_dispatch. An unknown project
+// is refused before the host is asked.
+func TestCompletionTarget_NamesTheRun(t *testing.T) {
+	tests := []struct {
+		tool string
+		kind string
+		args map[string]any
+		path string
+	}{
+		{global.ToolTaskRun, global.RunKindRun, map[string]any{"project": "kp"}, "main"},
+		{global.ToolTaskDispatch, global.RunKindDispatch, map[string]any{"project": "kp", "path": "d1", "prompt": "Do it."}, "d1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.tool, func(t *testing.T) {
+			var mu sync.Mutex
+			var infos []CompletionInfo
+			var delivered []Delivery
+			p := &Provider{}
+			p.RegisterTools(toolspec.Deps{Cfg: newPreparedConfig(t), Host: HostDeps{
+				Dispatcher: stubDispatcher{},
+				CompletionTarget: func(_ *toolspec.ToolCall, run CompletionInfo) json.RawMessage {
+					infos = append(infos, run)
+					return json.RawMessage(`{"chat":"alice"}`)
+				},
+				Deliver: func(d Delivery) { mu.Lock(); delivered = append(delivered, d); mu.Unlock() },
+			}})
+			if _, err := p.projects.Create("kp", "KP", "", "", "", "none"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := p.tasks.CreateTaskSet("kp", "main", "Main", "", nil, false, global.Limits{}, true, ""); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := p.tasks.CreateTask("kp", "main", "Task", "", &global.WorkExecution{Prompt: "Do it."}, nil); err != nil {
+				t.Fatal(err)
+			}
+
+			handle := p.handleTaskRun
+			if tt.tool == global.ToolTaskDispatch {
+				handle = p.handleTaskDispatch
+			}
+			missing := map[string]any{}
+			for k, v := range tt.args {
+				missing[k] = v
+			}
+			missing["project"] = "nobody"
+			if res, err := handle(call(missing)); err != nil || !res.IsError || !strings.Contains(res.ForLLM, "project not found: nobody") {
+				t.Errorf("unknown project: %v %+v", err, res)
+			}
+			if len(infos) != 0 {
+				t.Fatalf("CompletionTarget asked about an unknown project: %+v", infos)
+			}
+
+			if res, err := handle(call(tt.args)); err != nil || res.IsError {
+				t.Fatalf("%s: %v %+v", tt.tool, err, res)
+			}
+			p.runner.Wait()
+
+			if len(infos) != 1 {
+				t.Fatalf("CompletionTarget called %d times, want 1", len(infos))
+			}
+			info := infos[0]
+			if info.Project != "kp" || info.Kind != tt.kind || info.RunID == "" {
+				t.Errorf("CompletionInfo = %+v, want project kp, kind %s and a run id", info, tt.kind)
+			}
+			records := runRecordFiles(t, p)
+			if len(records) != 1 || filepath.Base(records[0]) != info.RunID+global.RunRecordSuffix {
+				t.Errorf("records = %v, want the one of run %s", records, info.RunID)
+			}
+			if len(delivered) != 1 || delivered[0].RunID != info.RunID || delivered[0].Project != info.Project || delivered[0].Path != tt.path {
+				t.Fatalf("deliveries = %+v, want one for run %s of %s", delivered, info.RunID, info.Project)
+			}
+			p.runner.Delivered(delivered[0].Project, delivered[0].RunID, delivered[0].Path)
 			if left := runRecordFiles(t, p); len(left) != 0 {
 				t.Errorf("records after confirmation: %v", left)
 			}

@@ -16,6 +16,7 @@ import (
 
 	"go.bison9.com/maestro/global"
 	"go.bison9.com/maestro/internal/runlock"
+	"go.bison9.com/maestro/projects"
 )
 
 // WithTaskSetIdle runs fn, which resets or deletes task set path or one of
@@ -43,6 +44,9 @@ func (r *Runner) WithTaskIdle(project, path string, fn func() error) error {
 }
 
 func (r *Runner) withIdle(project, path, action string, drop bool, fn func() error) error {
+	if err := projects.ValidateName(project); err != nil {
+		return fmt.Errorf("project not found: %s", project)
+	}
 	startLock, err := runlock.LockStart(filepath.Dir(r.runsDir(project)), r.config.DirMode(), r.config.FileMode())
 	if err != nil {
 		if errors.Is(err, runlock.ErrProjectGone) {

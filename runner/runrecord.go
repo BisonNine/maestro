@@ -23,6 +23,7 @@ import (
 	"go.bison9.com/maestro/global"
 	"go.bison9.com/maestro/internal/runlock"
 	"go.bison9.com/maestro/llm"
+	"go.bison9.com/maestro/projects"
 	"go.bison9.com/maestro/tasks"
 )
 
@@ -132,6 +133,40 @@ func (r *Runner) runsDir(project string) string {
 	return filepath.Join(r.config.ProjectsDir(), project, global.RunsDir)
 }
 
+// ProjectName returns the name of project's directory, which is the name
+// Maestro gives the project in its run records, completion notifications and
+// RunInfo. It differs from project only on a filesystem that ignores letter
+// case, when the caller spelled the name differently. It fails if project is
+// not a valid project name or does not exist.
+func (r *Runner) ProjectName(project string) (string, error) {
+	if !r.tasks.ProjectExists(project) {
+		return "", fmt.Errorf("project not found: %s", project)
+	}
+	dir := r.config.ProjectsDir()
+	want, err := os.Stat(filepath.Join(dir, project))
+	if err != nil {
+		return "", fmt.Errorf("project not found: %s", project)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", fmt.Errorf("failed to read projects directory: %w", err)
+	}
+	for _, e := range entries {
+		if e.Name() == project {
+			return project, nil
+		}
+	}
+	for _, e := range entries {
+		if !e.IsDir() || projects.ValidateName(e.Name()) != nil {
+			continue
+		}
+		if info, err := os.Stat(filepath.Join(dir, e.Name())); err == nil && os.SameFile(want, info) {
+			return e.Name(), nil
+		}
+	}
+	return "", fmt.Errorf("project not found: %s", project)
+}
+
 // startRun creates the record for a new run or dispatch and takes its lock,
 // under the project's start lock. The start lock makes "no live run" and
 // "create my record" one step for every process sharing the directory, and
@@ -143,7 +178,9 @@ func (r *Runner) runsDir(project string) string {
 // (normaliseInterrupted) before the run looks for eligible tasks, and those
 // it takes task sets from (takenSets) are returned in runStart.covered, for
 // the run to take over once it is committed. The task sets under the run's
-// path are listed here too. ID, State and the start times are filled in here.
+// path are listed here too. State and the start times are filled in here,
+// and ID unless the caller chose it (RunRequest.RunID): a chosen id must be
+// a UUID in canonical form that no record of the project has.
 func (r *Runner) startRun(rec RunRecord) (*activeRun, runStart, error) {
 	var start runStart
 	dir := r.runsDir(rec.Project)
@@ -173,8 +210,12 @@ func (r *Runner) startRun(rec RunRecord) (*activeRun, runStart, error) {
 		}
 	}
 
+	if rec.ID == "" {
+		rec.ID = uuid.New().String()
+	} else if err := r.checkNewRunID(dir, rec.ID); err != nil {
+		return nil, start, err
+	}
 	now := time.Now()
-	rec.ID = uuid.New().String()
 	rec.State = global.RunStateRunning
 	rec.StartedAt = now
 	rec.LastStartedAt = now
@@ -202,6 +243,22 @@ func (r *Runner) startRun(rec RunRecord) (*activeRun, runStart, error) {
 	}
 	heldRuns.Store(ar.recordPath, ar)
 	return ar, start, nil
+}
+
+// checkNewRunID refuses id for a new run unless it is a UUID in canonical
+// form (as uuid.New gives) and no record in dir has it.
+func (r *Runner) checkNewRunID(dir, id string) error {
+	if parsed, err := uuid.Parse(id); err != nil || parsed.String() != id {
+		return fmt.Errorf("invalid run id %q: must be a UUID in canonical form", id)
+	}
+	_, err := os.Lstat(filepath.Join(dir, id+global.RunRecordSuffix))
+	if err == nil {
+		return fmt.Errorf("run id %s is already in use", id)
+	}
+	if !os.IsNotExist(err) {
+		return fmt.Errorf("failed to check run id %s: %w", id, err)
+	}
+	return nil
 }
 
 // commitTaskSets records the task sets the run owes a completion and the
@@ -648,6 +705,10 @@ func (ar *activeRun) confirm(path string) bool {
 // from here; it is handed over again after that process restarts. An unknown
 // run or path is ignored: the confirmation came late, or twice.
 func (r *Runner) Delivered(project, runID, path string) {
+	if err := projects.ValidateName(project); err != nil {
+		r.logger.Warnf("Delivered: %q is not a project name", project)
+		return
+	}
 	if runID == "" || strings.ContainsAny(runID, `/\`) || strings.Contains(runID, "..") {
 		r.logger.Warnf("Delivered: %q is not a run id", runID)
 		return

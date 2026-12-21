@@ -18,6 +18,7 @@ import (
 
 	"go.bison9.com/maestro/global"
 	"go.bison9.com/maestro/internal/runlock"
+	"go.bison9.com/maestro/projects"
 	"go.bison9.com/maestro/tasks"
 )
 
@@ -151,7 +152,8 @@ func (r *Runner) Recover(opts RecoverOptions) {
 		return
 	}
 	for _, e := range entries {
-		if !e.IsDir() {
+		// A directory whose name is not a project name is no project's.
+		if !e.IsDir() || projects.ValidateName(e.Name()) != nil {
 			continue
 		}
 		project := e.Name()

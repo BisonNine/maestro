@@ -4,6 +4,47 @@ All notable changes to Maestro are recorded here, in the
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format. The changelog
 starts with 0.5.16; earlier versions are not recorded here.
 
+## [0.5.17]
+
+### Security
+
+- `Runner.Delivered` ignores a project that is not a valid project name
+  (letters, digits, `-`, and `_`, starting with a letter or digit, at most
+  64 characters; so never empty, `.`, `..`, or containing `/` or `\`),
+  logging a warning. Before, a
+  name such as `../../other/projects/x` made it read, lock, and change run
+  records outside the projects directory. `taskset_delete`, `taskset_reset`,
+  and `task_delete` (`Runner.WithTaskSetIdle`, `Runner.WithTaskIdle`) refuse
+  such a project with `project not found` before creating anything, and
+  `Runner.Recover` skips directories in the projects directory whose names
+  are not project names.
+
+### Added
+
+- `global.RunRequest.RunID` and `runner.DispatchRequest.RunID`: a host that
+  calls the runner directly may choose the run's id (a UUID in canonical
+  form never used before by a run of the project); empty lets Maestro choose. `Runner.ProjectName`
+  returns the name of a project's directory, and `projects.ValidateName`
+  checks a project name.
+
+### Changed
+
+- **BREAKING (embedding hosts):** `HostDeps.CompletionTarget` is told which
+  run it is for. Hosts must update their function to the new signature
+  `func(call *toolspec.ToolCall, run maestro.CompletionInfo) json.RawMessage`.
+  `maestro.CompletionInfo` has `Project` (the project's name as its
+  directory is named), `RunID` (the id the run's record gets), and `Kind`
+  (`run` for `task_run`, `dispatch` for `task_dispatch`). The run id is now
+  chosen before the host is asked, so `RunInfo.ID` after a restart and
+  `Delivery.RunID` equal `CompletionInfo.RunID`, and `RunInfo.Project` and
+  `Delivery.Project` equal `CompletionInfo.Project`. A host can bind a
+  signed target to one run, so that a target copied into another run record
+  is detected. `CompletionTarget` is now called only once the project is
+  known to exist.
+- `task_run` and `task_dispatch` name the project as its directory is named
+  in run records and completion notifications, also when the call spelled
+  it with other letter case on a filesystem that ignores case.
+
 ## [0.5.16]
 
 ### Security

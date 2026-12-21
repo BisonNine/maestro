@@ -46,10 +46,15 @@ type HostDeps struct {
 	// handled, not when the tasks later run.
 	Billing func(ctx context.Context) string
 	// CompletionTarget, when set, is called while task_run or task_dispatch
-	// is handled. What it returns identifies the caller to the host (opaque to
-	// Maestro); it is stored with the run, handed back by Runner.Recover after
-	// a restart (RunInfo.Target), and given to Deliver.
-	CompletionTarget func(call *toolspec.ToolCall) json.RawMessage
+	// is handled, once the project is known to exist and before the run
+	// starts. run names the run it is for. What it returns identifies the
+	// caller to the host (opaque to Maestro); it is stored with the run,
+	// handed back by Runner.Recover after a restart (RunInfo.Target), and
+	// given to Deliver. A host that signs it can bind it to run.Project and
+	// run.RunID: the run's record is created with that id in that project's
+	// directory, so RunInfo.ID and Delivery.RunID equal run.RunID, and
+	// RunInfo.Project and Delivery.Project equal run.Project.
+	CompletionTarget func(call *toolspec.ToolCall, run CompletionInfo) json.RawMessage
 	// Deliver, when set together with CompletionTarget, delivers the
 	// completion notifications of task_run and task_dispatch in place of
 	// call.Notify, and makes them durable: a run is kept until the host calls
@@ -79,7 +84,7 @@ type Provider struct {
 	markNonDestructive bool
 	hostDispatched     bool
 	knowledge          bool // a knowledge source is set: the knowledge parameter is offered
-	completionTarget   func(call *toolspec.ToolCall) json.RawMessage
+	completionTarget   func(call *toolspec.ToolCall, run CompletionInfo) json.RawMessage
 	deliver            func(Delivery)
 	deps               toolspec.Deps
 }
